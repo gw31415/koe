@@ -1,0 +1,211 @@
+namespace koe_driver;
+
+const SEL_BASE_CLASS: u32 = 0x62636C73u32
+const SEL_CLASS: u32 = 0x636C6173u32
+const SEL_OWNER: u32 = 0x73746476u32
+const SEL_NAME: u32 = 0x6C6E616Du32
+const SEL_MANUFACTURER: u32 = 0x6C6D616Bu32
+const SEL_OWNED: u32 = 0x6F776E64u32
+const SEL_BOX_LIST: u32 = 0x626F7823u32
+const SEL_UID_TO_BOX: u32 = 0x75696462u32
+const SEL_DEVICE_LIST: u32 = 0x64657623u32
+pub const SEL_UID_TO_DEVICE: u32 = 0x75696464u32
+const SEL_RESOURCE_BUNDLE: u32 = 0x72737263u32
+const SEL_DEVICE_UID: u32 = 0x75696420u32
+const SEL_MODEL_UID: u32 = 0x6D756964u32
+const SEL_TRANSPORT: u32 = 0x7472616Eu32
+const SEL_RELATED: u32 = 0x616B696Eu32
+const SEL_CLOCK_DOMAIN: u32 = 0x636C6B64u32
+const SEL_ALIVE: u32 = 0x6C69766Eu32
+const SEL_RUNNING: u32 = 0x676F696Eu32
+const SEL_CAN_DEFAULT: u32 = 0x64666C74u32
+const SEL_CAN_SYSTEM: u32 = 0x73666C74u32
+const SEL_LATENCY: u32 = 0x6C746E63u32
+const SEL_STREAMS: u32 = 0x73746D23u32
+const SEL_CONTROLS: u32 = 0x6374726Cu32
+const SEL_SAFETY: u32 = 0x73616674u32
+pub const SEL_RATE: u32 = 0x6E737274u32
+const SEL_RATES: u32 = 0x6E737223u32
+const SEL_HIDDEN: u32 = 0x6869646Eu32
+const SEL_STEREO: u32 = 0x64636832u32
+const SEL_LAYOUT: u32 = 0x73726E64u32
+const SEL_ZERO_PERIOD: u32 = 0x72696E67u32
+const SEL_CLOCK_ALGORITHM: u32 = 0x636C6F6Bu32
+const SEL_CLOCK_STABLE: u32 = 0x63737462u32
+pub const SEL_ACTIVE: u32 = 0x73616374u32
+const SEL_DIRECTION: u32 = 0x73646972u32
+const SEL_TERMINAL: u32 = 0x7465726Du32
+const SEL_STARTING_CHANNEL: u32 = 0x7363686Eu32
+pub const SEL_VIRTUAL_FORMAT: u32 = 0x73666D74u32
+const SEL_VIRTUAL_FORMATS: u32 = 0x73666D61u32
+pub const SEL_PHYSICAL_FORMAT: u32 = 0x70667420u32
+const SEL_PHYSICAL_FORMATS: u32 = 0x70667461u32
+
+const CLASS_OBJECT: u32 = 0x616F626Au32
+const CLASS_PLUGIN: u32 = 0x61706C67u32
+const CLASS_DEVICE: u32 = 0x61646576u32
+const CLASS_STREAM: u32 = 0x61737472u32
+
+const TRANSPORT_VIRTUAL: u32 = 0x76697274u32
+const TERMINAL_MICROPHONE: u32 = 0x6D696372u32
+const TERMINAL_SPEAKER: u32 = 0x73706B72u32
+const CLOCK_RAW: u32 = 0x72617777u32
+const FORMAT_LPCM: u32 = 0x6C70636Du32
+/// Float | Packed。ネイティブエンディアン。
+const FORMAT_FLAGS: u32 = 9
+const CHANNEL_MONO: u32 = 42
+
+/// CFString は呼び手が Release するので、大きさを聞かれただけでは作らない。
+@derive(Copy, Eq)
+pub enum Text {
+    None,
+    Name,
+    Manufacturer,
+    Uid,
+    ModelUid,
+    Empty,
+}
+
+/// 属性 1 つぶんの答え。`words` はそのままのバイト列(リトルエンディアン)。
+@derive(Copy)
+pub struct Reply {
+    code: i32
+    size: u32
+    text: Text
+    words: [u64; 7]
+}
+
+/// 読むたびに変わる値だけを呼び手が渡す。
+@derive(Copy)
+pub struct Live {
+    running: u32
+    active_in: u32
+    active_out: u32
+    uid_matches: bool
+}
+
+fn pair(lo: u32, hi: u32) -> u64 { lo.to_u64() | (hi.to_u64() << 32) }
+
+fn fail_with(code: i32) -> Reply { Reply { code: code, size: 0u32, text: .None, words: [0u64; 7] } }
+
+fn words(size: u32, w: [u64; 7]) -> Reply { Reply { code: OK, size: size, text: .None, words: w } }
+
+fn value(v: u32) -> Reply { words(4u32, [v.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]) }
+
+fn real(v: f64) -> Reply { words(8u32, [v.to_bits(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]) }
+
+fn text(t: Text) -> Reply { Reply { code: OK, size: 8u32, text: t, words: [0u64; 7] } }
+
+fn empty() -> Reply { words(0u32, [0u64; 7]) }
+
+fn one(a: u32) -> Reply { value(a) }
+
+fn two(a: u32, b: u32) -> Reply { words(8u32, [pair(a, b), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]) }
+
+/// AudioStreamBasicDescription。
+pub fn format_words() -> [u64; 7] {
+    [
+        SAMPLE_RATE.to_bits(),
+        pair(FORMAT_LPCM, FORMAT_FLAGS),
+        pair(4u32, 1u32),
+        pair(4u32, 1u32),
+        pair(32u32, 0u32),
+        0u64,
+        0u64,
+    ]
+}
+
+fn format() -> Reply { words(40u32, format_words()) }
+
+fn ranged_format() -> Reply {
+    let w: [u64; 7] = format_words()
+    w[5] = SAMPLE_RATE.to_bits()
+    w[6] = SAMPLE_RATE.to_bits()
+    words(56u32, w)
+}
+
+fn scoped_streams(scope: u32) -> Reply {
+    if scope == SCOPE_GLOBAL { return two(OBJ_STREAM_IN, OBJ_STREAM_OUT) }
+    if scope == SCOPE_INPUT { return one(OBJ_STREAM_IN) }
+    if scope == SCOPE_OUTPUT { return one(OBJ_STREAM_OUT) }
+    empty()
+}
+
+fn plugin_property(sel: u32, live: Live) -> Reply {
+    if sel == SEL_BASE_CLASS { return value(CLASS_OBJECT) }
+    if sel == SEL_CLASS { return value(CLASS_PLUGIN) }
+    if sel == SEL_OWNER { return value(0u32) }
+    if sel == SEL_MANUFACTURER { return text(.Manufacturer) }
+    if sel == SEL_OWNED || sel == SEL_DEVICE_LIST { return one(OBJ_DEVICE) }
+    if sel == SEL_BOX_LIST { return empty() }
+    if sel == SEL_UID_TO_BOX { return value(0u32) }
+    if sel == SEL_UID_TO_DEVICE { return value(if live.uid_matches { OBJ_DEVICE } else { 0u32 }) }
+    if sel == SEL_RESOURCE_BUNDLE { return text(.Empty) }
+    fail_with(ERR_UNKNOWN_PROPERTY)
+}
+
+fn device_property(sel: u32, scope: u32, live: Live) -> Reply {
+    if sel == SEL_BASE_CLASS { return value(CLASS_OBJECT) }
+    if sel == SEL_CLASS { return value(CLASS_DEVICE) }
+    if sel == SEL_OWNER { return value(OBJ_PLUGIN) }
+    if sel == SEL_NAME { return text(.Name) }
+    if sel == SEL_MANUFACTURER { return text(.Manufacturer) }
+    if sel == SEL_DEVICE_UID { return text(.Uid) }
+    if sel == SEL_MODEL_UID { return text(.ModelUid) }
+    if sel == SEL_OWNED || sel == SEL_STREAMS { return scoped_streams(scope) }
+    if sel == SEL_TRANSPORT { return value(TRANSPORT_VIRTUAL) }
+    if sel == SEL_RELATED { return one(OBJ_DEVICE) }
+    if sel == SEL_CLOCK_DOMAIN { return value(0u32) }
+    if sel == SEL_ALIVE { return value(1u32) }
+    if sel == SEL_RUNNING { return value(if live.running > 0u32 { 1u32 } else { 0u32 }) }
+    if sel == SEL_CAN_DEFAULT { return value(if scope == SCOPE_INPUT { 1u32 } else { 0u32 }) }
+    if sel == SEL_CAN_SYSTEM { return value(0u32) }
+    if sel == SEL_LATENCY || sel == SEL_SAFETY { return value(0u32) }
+    if sel == SEL_CONTROLS { return empty() }
+    if sel == SEL_RATE { return real(SAMPLE_RATE) }
+    if sel == SEL_RATES {
+        return words(16u32, [SAMPLE_RATE.to_bits(), SAMPLE_RATE.to_bits(), 0u64, 0u64, 0u64, 0u64, 0u64])
+    }
+    if sel == SEL_HIDDEN { return value(0u32) }
+    if sel == SEL_STEREO { return two(1u32, 1u32) }
+    if sel == SEL_LAYOUT {
+        // tag=UseChannelDescriptions, bitmap=0, 記述 1 個(mono)。
+        return words(32u32, [0u64, pair(1u32, CHANNEL_MONO), 0u64, 0u64, 0u64, 0u64, 0u64])
+    }
+    if sel == SEL_ZERO_PERIOD { return value(ZERO_PERIOD.to_u32()) }
+    // 時刻印は mach_absolute_time から誤差なく計算するので、HAL に平滑化させると遅れるだけになる。
+    if sel == SEL_CLOCK_ALGORITHM { return value(CLOCK_RAW) }
+    if sel == SEL_CLOCK_STABLE { return value(1u32) }
+    fail_with(ERR_UNKNOWN_PROPERTY)
+}
+
+fn stream_property(object: u32, sel: u32, live: Live) -> Reply {
+    let input: bool = object == OBJ_STREAM_IN
+    if sel == SEL_BASE_CLASS { return value(CLASS_OBJECT) }
+    if sel == SEL_CLASS { return value(CLASS_STREAM) }
+    if sel == SEL_OWNER { return value(OBJ_DEVICE) }
+    if sel == SEL_OWNED { return empty() }
+    if sel == SEL_ACTIVE { return value(if input { live.active_in } else { live.active_out }) }
+    if sel == SEL_DIRECTION { return value(if input { 1u32 } else { 0u32 }) }
+    if sel == SEL_TERMINAL { return value(if input { TERMINAL_MICROPHONE } else { TERMINAL_SPEAKER }) }
+    if sel == SEL_STARTING_CHANNEL { return value(1u32) }
+    if sel == SEL_LATENCY { return value(0u32) }
+    if sel == SEL_VIRTUAL_FORMAT || sel == SEL_PHYSICAL_FORMAT { return format() }
+    if sel == SEL_VIRTUAL_FORMATS || sel == SEL_PHYSICAL_FORMATS { return ranged_format() }
+    fail_with(ERR_UNKNOWN_PROPERTY)
+}
+
+pub fn property(object: u32, sel: u32, scope: u32, live: Live) -> Reply {
+    if object == OBJ_PLUGIN { return plugin_property(sel, live) }
+    if object == OBJ_DEVICE { return device_property(sel, scope, live) }
+    if object == OBJ_STREAM_IN || object == OBJ_STREAM_OUT { return stream_property(object, sel, live) }
+    fail_with(ERR_BAD_OBJECT)
+}
+
+pub fn settable(object: u32, sel: u32) -> bool {
+    if object == OBJ_DEVICE { return sel == SEL_RATE }
+    if object == OBJ_STREAM_IN || object == OBJ_STREAM_OUT {
+        return sel == SEL_ACTIVE || sel == SEL_VIRTUAL_FORMAT || sel == SEL_PHYSICAL_FORMAT
+    }
+    false
+}

@@ -1,0 +1,24 @@
+/// `koe_driver`: 仮想デバイス Koe の AudioServerPlugIn。
+Package {
+    name: "koe_driver"
+    ffi: Ffi {
+        symbols: [
+            "@indirect",
+            "koe_*",
+            "KoeDriverFactory",
+            "CFEqual",
+            "CFRelease",
+            "CFStringCreateWithCString",
+            "CFUUIDGetUUIDBytes",
+            "calloc",
+            "mach_absolute_time",
+            "mach_timebase_info",
+            "memset",
+            "os_unfair_lock_lock",
+            "os_unfair_lock_unlock",
+        ]
+        macos: Link {
+            frameworks: ["CoreFoundation"]
+        }
+    }
+}

@@ -1,0 +1,131 @@
+namespace koe_driver;
+
+const UTF8: u32 = 0x08000100u32
+
+fn make_text(t: Text) -> u64 needs { Cf } {
+    let s: std.ffi.CStr = match t {
+        .Name => c"Koe"
+        .Manufacturer => c"koe"
+        .Uid => c"Koe_UID"
+        .ModelUid => c"Koe_ModelUID"
+        .Empty => c""
+        .None => c""
+    }
+    Cf.string(0u64, s, UTF8)
+}
+
+fn live_state(state: u64, sel: u32, qualifier_size: u32, qualifier: u64) -> Live needs { std.Unsafe, Cf } {
+    let matches: bool = false
+    if sel == SEL_UID_TO_DEVICE && qualifier_size == 8u32 && qualifier != 0u64 {
+        let asked: u64 = rd64(qualifier)
+        if asked != 0u64 {
+            let ours: u64 = make_text(.Uid)
+            matches = Cf.equal(asked, ours) != 0u8
+            Cf.release(ours)
+        }
+    }
+    Live {
+        running: rd32(state + AT_RUNNING)
+        active_in: rd32(state + AT_ACTIVE_IN)
+        active_out: rd32(state + AT_ACTIVE_OUT)
+        uid_matches: matches
+    }
+}
+
+fn read_address(at: u64) -> Address needs { std.Unsafe } { std.ffi.Ptr.from_raw<Address>(at).read() }
+
+fn lookup(state: u64, object: u32, address: u64, qualifier_size: u32, qualifier: u64) -> Reply needs { std.Unsafe, Cf } {
+    let a: Address = read_address(address)
+    property(object, a.selector, a.scope, live_state(state, a.selector, qualifier_size, qualifier))
+}
+
+pub fn has_property(state: u64, object: u32, address: u64) -> u8 needs { std.Unsafe, Cf } {
+    if address == 0u64 { return 0u8 }
+    if lookup(state, object, address, 0u32, 0u64).code == OK { 1u8 } else { 0u8 }
+}
+
+pub fn is_settable(state: u64, object: u32, address: u64, out: u64) -> i32 needs { std.Unsafe, Cf } {
+    if address == 0u64 || out == 0u64 { return ERR_ILLEGAL }
+    let r: Reply = lookup(state, object, address, 0u32, 0u64)
+    if r.code != OK { return r.code }
+    wr8(out, if settable(object, read_address(address).selector) { 1u8 } else { 0u8 })
+    OK
+}
+
+fn qualifier_ok(sel: u32, size: u32, at: u64) -> bool {
+    sel != SEL_UID_TO_DEVICE || (size == 8u32 && at != 0u64)
+}
+
+pub fn data_size(state: u64, object: u32, address: u64, qualifier_size: u32, qualifier: u64, out: u64) -> i32 needs { std.Unsafe, Cf } {
+    if address == 0u64 || out == 0u64 { return ERR_ILLEGAL }
+    let r: Reply = lookup(state, object, address, qualifier_size, qualifier)
+    if r.code != OK { return r.code }
+    wr32(out, r.size)
+    OK
+}
+
+pub fn get_data(
+    state: u64,
+    object: u32,
+    address: u64,
+    qualifier_size: u32,
+    qualifier: u64,
+    capacity: u32,
+    out_size: u64,
+    out: u64,
+) -> i32 needs { std.Unsafe, Cf } {
+    if address == 0u64 || out_size == 0u64 { return ERR_ILLEGAL }
+    let r: Reply = lookup(state, object, address, qualifier_size, qualifier)
+    if r.code != OK { return r.code }
+    if !qualifier_ok(read_address(address).selector, qualifier_size, qualifier) { return ERR_BAD_SIZE }
+    if capacity < r.size { return ERR_BAD_SIZE }
+    if r.size > 0u32 && out == 0u64 { return ERR_ILLEGAL }
+    if r.text != .None {
+        wr64(out, make_text(r.text))
+    } else {
+        let w: [u64; 7] = r.words
+        for i in 0u32..(r.size / 4u32) {
+            let word: u64 = w[(i / 2u32).to_u64()]
+            let half: u64 = if i % 2u32 == 0u32 { word } else { word >> 32 }
+            wr32(out + i.to_u64() * 4u64, half.to_u32())
+        }
+    }
+    wr32(out_size, r.size)
+    OK
+}
+
+fn same_format(at: u64) -> bool needs { std.Unsafe } {
+    let want: [u64; 7] = format_words()
+    // mReserved(上位 32bit)は比べない。
+    rd64(at) == want[0] && rd64(at + 8u64) == want[1] && rd64(at + 16u64) == want[2] && rd64(at + 24u64) == want[3] && rd32(at + 32u64) == want[4].to_u32()
+}
+
+fn notify(state: u64, object: u32, sel: u32) needs { std.Unsafe, Host } {
+    let host: u64 = rd64(state + AT_HOST)
+    if host == 0u64 { return }
+    let at: u64 = state + AT_NOTIFY_ADDR
+    wr32(at, sel)
+    wr32(at + 4u64, SCOPE_GLOBAL)
+    wr32(at + 8u64, 0u32)
+    let _ = Host.properties_changed(rd64(host), host, object, 1u32, at)
+}
+
+pub fn set_data(state: u64, object: u32, address: u64, size: u32, data: u64) -> i32 needs { std.Unsafe, Cf, Host } {
+    if address == 0u64 || data == 0u64 { return ERR_ILLEGAL }
+    let r: Reply = lookup(state, object, address, 0u32, 0u64)
+    if r.code != OK { return r.code }
+    let sel: u32 = read_address(address).selector
+    if !settable(object, sel) { return ERR_UNSUPPORTED }
+    if size < r.size { return ERR_BAD_SIZE }
+    if sel == SEL_RATE { return if rdf64(data) == SAMPLE_RATE { OK } else { ERR_FORMAT } }
+    if sel == SEL_ACTIVE {
+        let at: u64 = state + (if object == OBJ_STREAM_IN { AT_ACTIVE_IN } else { AT_ACTIVE_OUT })
+        let next: u32 = if rd32(data) != 0u32 { 1u32 } else { 0u32 }
+        if rd32(at) != next {
+            wr32(at, next)
+            notify(state, object, sel)
+        }
+        return OK
+    }
+    if same_format(data) { OK } else { ERR_FORMAT }
+}

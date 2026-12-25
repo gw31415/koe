@@ -1,0 +1,283 @@
+namespace koe_driver;
+
+// kAudioServerPlugInTypeUUID / IUnknown / kAudioServerPlugInDriverInterfaceUUID を
+// 8 バイトずつリトルエンディアンで読んだもの。
+const TYPE_LO: u64 = 0x1A49B3E7B8BA3A44u64
+const TYPE_HI: u64 = 0xDB307018B9BE85B9u64
+const IUNKNOWN_LO: u64 = 0u64
+const IUNKNOWN_HI: u64 = 0x46000000000000C0u64
+const DRIVER_LO: u64 = 0xF14943CC3D77A5EEu64
+const DRIVER_HI: u64 = 0x173BD2E7968F008Eu64
+
+pub extern service Table {
+    @c_symbol("koe_query_interface")
+    fn query_interface() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
+    @c_symbol("koe_add_ref")
+    fn add_ref() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("koe_release")
+    fn release() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("koe_initialize")
+    fn initialize() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("koe_create_device")
+    fn create_device() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
+    @c_symbol("koe_destroy_device")
+    fn destroy_device() -> std.ffi.CFn<fn(u64, u32) -> i32>;
+    @c_symbol("koe_add_device_client")
+    fn add_device_client() -> std.ffi.CFn<fn(u64, u32, u64) -> i32>;
+    @c_symbol("koe_remove_device_client")
+    fn remove_device_client() -> std.ffi.CFn<fn(u64, u32, u64) -> i32>;
+    @c_symbol("koe_perform_change")
+    fn perform_change() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>;
+    @c_symbol("koe_abort_change")
+    fn abort_change() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>;
+    @c_symbol("koe_has_property")
+    fn has_property() -> std.ffi.CFn<fn(u64, u32, i32, u64) -> u8>;
+    @c_symbol("koe_is_property_settable")
+    fn is_property_settable() -> std.ffi.CFn<fn(u64, u32, i32, u64, u64) -> i32>;
+    @c_symbol("koe_get_property_data_size")
+    fn get_property_data_size() -> std.ffi.CFn<fn(u64, u32, i32, u64, u32, u64, u64) -> i32>;
+    @c_symbol("koe_get_property_data")
+    fn get_property_data() -> std.ffi.CFn<fn(u64, u32, i32, u64, u32, u64, u32, u64, u64) -> i32>;
+    @c_symbol("koe_set_property_data")
+    fn set_property_data() -> std.ffi.CFn<fn(u64, u32, i32, u64, u32, u64, u32, u64) -> i32>;
+    @c_symbol("koe_start_io")
+    fn start_io() -> std.ffi.CFn<fn(u64, u32, u32) -> i32>;
+    @c_symbol("koe_stop_io")
+    fn stop_io() -> std.ffi.CFn<fn(u64, u32, u32) -> i32>;
+    @c_symbol("koe_get_zero_time_stamp")
+    fn get_zero_time_stamp() -> std.ffi.CFn<fn(u64, u32, u32, u64, u64, u64) -> i32>;
+    @c_symbol("koe_will_do_io")
+    fn will_do_io() -> std.ffi.CFn<fn(u64, u32, u32, u32, u64, u64) -> i32>;
+    @c_symbol("koe_begin_io")
+    fn begin_io() -> std.ffi.CFn<fn(u64, u32, u32, u32, u32, u64) -> i32>;
+    @c_symbol("koe_do_io")
+    fn do_io() -> std.ffi.CFn<fn(u64, u32, u32, u32, u32, u32, u64, u64, u64) -> i32>;
+    @c_symbol("koe_end_io")
+    fn end_io() -> std.ffi.CFn<fn(u64, u32, u32, u32, u32, u64) -> i32>;
+}
+
+/// AudioServerPlugInDriverInterface の並びそのもの。先頭の _reserved は calloc の 0。
+fn fill_table(at: u64) needs { std.Unsafe, Table } {
+    wr64(at + 8u64, Table.query_interface().raw())
+    wr64(at + 16u64, Table.add_ref().raw())
+    wr64(at + 24u64, Table.release().raw())
+    wr64(at + 32u64, Table.initialize().raw())
+    wr64(at + 40u64, Table.create_device().raw())
+    wr64(at + 48u64, Table.destroy_device().raw())
+    wr64(at + 56u64, Table.add_device_client().raw())
+    wr64(at + 64u64, Table.remove_device_client().raw())
+    wr64(at + 72u64, Table.perform_change().raw())
+    wr64(at + 80u64, Table.abort_change().raw())
+    wr64(at + 88u64, Table.has_property().raw())
+    wr64(at + 96u64, Table.is_property_settable().raw())
+    wr64(at + 104u64, Table.get_property_data_size().raw())
+    wr64(at + 112u64, Table.get_property_data().raw())
+    wr64(at + 120u64, Table.set_property_data().raw())
+    wr64(at + 128u64, Table.start_io().raw())
+    wr64(at + 136u64, Table.stop_io().raw())
+    wr64(at + 144u64, Table.get_zero_time_stamp().raw())
+    wr64(at + 152u64, Table.will_do_io().raw())
+    wr64(at + 160u64, Table.begin_io().raw())
+    wr64(at + 168u64, Table.do_io().raw())
+    wr64(at + 176u64, Table.end_io().raw())
+}
+
+@export("KoeDriverFactory")
+pub fn koe_driver_factory(_allocator: u64, type_uuid: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Sys, Cf, Table } {
+            create(type_uuid)
+        }
+    }
+}
+
+fn create(type_uuid: u64) -> u64 needs { std.Unsafe, Sys, Cf, Table } {
+    if type_uuid == 0u64 { return 0u64 }
+    let asked: Uuid = Cf.uuid_bytes(type_uuid)
+    if asked.lo != TYPE_LO || asked.hi != TYPE_HI { return 0u64 }
+    let state: u64 = Sys.calloc(1u64, STATE_BYTES)
+    if state == 0u64 { return 0u64 }
+    fill_table(state + AT_VTABLE)
+    wr64(state + AT_VTABLE_PTR, state + AT_VTABLE)
+    wr32(state + AT_REFS, 1u32)
+    wr32(state + AT_ACTIVE_IN, 1u32)
+    wr32(state + AT_ACTIVE_OUT, 1u32)
+    state
+}
+
+fn add_refs(state: u64, delta: i32) -> u32 needs { std.Unsafe, Sys } {
+    Sys.lock(state + AT_LOCK)
+    let now: u32 = rd32(state + AT_REFS)
+    // 0 でも解放しない。遅れて届く呼び出しが解放済みの表を踏まないように。
+    let next: u32 = if delta > 0i32 { now.wrapping_add(1u32) } else if now > 0u32 { now - 1u32 } else { 0u32 }
+    wr32(state + AT_REFS, next)
+    Sys.unlock(state + AT_LOCK)
+    next
+}
+
+fn query(state: u64, lo: u64, hi: u64, out: u64) -> i32 needs { std.Unsafe, Sys } {
+    if out == 0u64 { return ERR_ILLEGAL }
+    let known: bool = (lo == IUNKNOWN_LO && hi == IUNKNOWN_HI) || (lo == DRIVER_LO && hi == DRIVER_HI)
+    if !known {
+        wr64(out, 0u64)
+        return E_NOINTERFACE
+    }
+    let _ = add_refs(state, 1i32)
+    wr64(out, state)
+    OK
+}
+
+@c_fn("koe_query_interface")
+fn koe_query_interface(driver: u64, lo: u64, hi: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Sys } { query(driver, lo, hi, out) } }
+}
+
+@c_fn("koe_add_ref")
+fn koe_add_ref(driver: u64) -> u32 {
+    provide { std.Unsafe } { provide { Sys } { add_refs(driver, 1i32) } }
+}
+
+@c_fn("koe_release")
+fn koe_release(driver: u64) -> u32 {
+    provide { std.Unsafe } { provide { Sys } { add_refs(driver, -1i32) } }
+}
+
+@c_fn("koe_initialize")
+fn koe_initialize(driver: u64, host: u64) -> i32 {
+    provide { std.Unsafe } {
+        wr64(driver + AT_HOST, host)
+        OK
+    }
+}
+
+@c_fn("koe_create_device")
+fn koe_create_device(_driver: u64, _description: u64, _client: u64, _out: u64) -> i32 { ERR_UNSUPPORTED }
+
+@c_fn("koe_destroy_device")
+fn koe_destroy_device(_driver: u64, _device: u32) -> i32 { ERR_UNSUPPORTED }
+
+fn device_only(device: u32) -> i32 { if device == OBJ_DEVICE { OK } else { ERR_BAD_OBJECT } }
+
+@c_fn("koe_add_device_client")
+fn koe_add_device_client(_driver: u64, device: u32, _client: u64) -> i32 { device_only(device) }
+
+@c_fn("koe_remove_device_client")
+fn koe_remove_device_client(_driver: u64, device: u32, _client: u64) -> i32 { device_only(device) }
+
+@c_fn("koe_perform_change")
+fn koe_perform_change(_driver: u64, device: u32, _action: u64, _info: u64) -> i32 { device_only(device) }
+
+@c_fn("koe_abort_change")
+fn koe_abort_change(_driver: u64, device: u32, _action: u64, _info: u64) -> i32 { device_only(device) }
+
+@c_fn("koe_has_property")
+fn koe_has_property(driver: u64, object: u32, _pid: i32, address: u64) -> u8 {
+    provide { std.Unsafe } { provide { Cf } { has_property(driver, object, address) } }
+}
+
+@c_fn("koe_is_property_settable")
+fn koe_is_property_settable(driver: u64, object: u32, _pid: i32, address: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Cf } { is_settable(driver, object, address, out) } }
+}
+
+@c_fn("koe_get_property_data_size")
+fn koe_get_property_data_size(
+    driver: u64,
+    object: u32,
+    _pid: i32,
+    address: u64,
+    qualifier_size: u32,
+    qualifier: u64,
+    out: u64,
+) -> i32 {
+    provide { std.Unsafe } { provide { Cf } { data_size(driver, object, address, qualifier_size, qualifier, out) } }
+}
+
+@c_fn("koe_get_property_data")
+fn koe_get_property_data(
+    driver: u64,
+    object: u32,
+    _pid: i32,
+    address: u64,
+    qualifier_size: u32,
+    qualifier: u64,
+    capacity: u32,
+    out_size: u64,
+    out: u64,
+) -> i32 {
+    provide { std.Unsafe } {
+        provide { Cf } { get_data(driver, object, address, qualifier_size, qualifier, capacity, out_size, out) }
+    }
+}
+
+@c_fn("koe_set_property_data")
+fn koe_set_property_data(
+    driver: u64,
+    object: u32,
+    _pid: i32,
+    address: u64,
+    _qualifier_size: u32,
+    _qualifier: u64,
+    size: u32,
+    data: u64,
+) -> i32 {
+    provide { std.Unsafe } { provide { Cf, Host } { set_data(driver, object, address, size, data) } }
+}
+
+@c_fn("koe_start_io")
+fn koe_start_io(driver: u64, device: u32, _client: u32) -> i32 {
+    provide { std.Unsafe } { provide { Sys } { start_io(driver, device) } }
+}
+
+@c_fn("koe_stop_io")
+fn koe_stop_io(driver: u64, device: u32, _client: u32) -> i32 {
+    provide { std.Unsafe } { provide { Sys } { stop_io(driver, device) } }
+}
+
+@c_fn("koe_get_zero_time_stamp")
+fn koe_get_zero_time_stamp(
+    driver: u64,
+    device: u32,
+    _client: u32,
+    out_sample: u64,
+    out_host: u64,
+    out_seed: u64,
+) -> i32 {
+    provide { std.Unsafe } { provide { Sys } { zero_time_stamp(driver, device, out_sample, out_host, out_seed) } }
+}
+
+@c_fn("koe_will_do_io")
+fn koe_will_do_io(_driver: u64, device: u32, _client: u32, operation: u32, out_will: u64, out_in_place: u64) -> i32 {
+    if device != OBJ_DEVICE { return ERR_BAD_OBJECT }
+    if out_will == 0u64 || out_in_place == 0u64 { return ERR_ILLEGAL }
+    provide { std.Unsafe } {
+        wr8(out_will, if operation == OP_READ_INPUT || operation == OP_WRITE_MIX { 1u8 } else { 0u8 })
+        wr8(out_in_place, 1u8)
+        OK
+    }
+}
+
+@c_fn("koe_begin_io")
+fn koe_begin_io(_driver: u64, device: u32, _client: u32, _operation: u32, _frames: u32, _cycle: u64) -> i32 {
+    device_only(device)
+}
+
+@c_fn("koe_do_io")
+fn koe_do_io(
+    driver: u64,
+    device: u32,
+    _stream: u32,
+    _client: u32,
+    operation: u32,
+    frames: u32,
+    cycle: u64,
+    buffer: u64,
+    _secondary: u64,
+) -> i32 {
+    provide { std.Unsafe } { do_io(driver, device, operation, frames, cycle, buffer) }
+}
+
+@c_fn("koe_end_io")
+fn koe_end_io(_driver: u64, device: u32, _client: u32, _operation: u32, _frames: u32, _cycle: u64) -> i32 {
+    device_only(device)
+}
