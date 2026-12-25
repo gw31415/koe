@@ -1,0 +1,308 @@
+namespace dsp
+
+const SR: f64 = 48000.0
+const BASE_F0: f64 = 110.0
+
+/// パルス列を固定の共鳴 3 つに通した声。`alpha` で共鳴だけをまとめて動かせるので正解が分かる。
+priv fn voice(n: u64, f0: f64, alpha: f64) -> Vec<f32> {
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    let t = 1000.0
+    while t < (n - 1).to_f64() {
+        let i = t.to_u64()
+        let frac = t - i.to_f64()
+        x[i] += 1.0 - frac
+        x[i + 1] += frac
+        t += SR / f0
+    }
+    for k in 0..3 {
+        let (fc, bw) = formant(k, alpha)
+        let r = std.f64.exp(-std.f64.PI * bw / SR)
+        let c = 2.0 * r * std.f64.cos(std.f64.TAU * fc / SR)
+        let y1 = 0.0
+        let y2 = 0.0
+        for i in 0..n {
+            let v = x[i] + c * y1 - r * r * y2
+            y2 = y1
+            y1 = v
+            x[i] = v
+        }
+    }
+    let peak = 0.0
+    for i in 0..n { peak = std.f64.max(peak, x[i].abs()) }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { out.push((0.3 * x[i] / peak).to_f32()) }
+    out
+}
+
+priv fn formant(k: u64, alpha: f64) -> (f64, f64) {
+    let (fc, bw) = if k == 0 { (700.0f64, 80.0f64) } else if k == 1 { (1220.0f64, 90.0f64) } else { (2600.0f64, 120.0f64) }
+    (fc * alpha, bw * alpha)
+}
+
+priv fn run(x: [f32], pitch: f32, formant_st: f32, block: u64) -> Vec<f32> {
+    let c = Changer.new(48000)
+    c.set(pitch, formant_st)
+    let y: Vec<f32> = Vec.filled(x.len(), 0.0)
+    let push = Timing { calls: 0, max_ns: 0, sum_ns: 0 }
+    let pull = Timing { calls: 0, max_ns: 0, sum_ns: 0 }
+    convert(mut c, x, mut y, block, mut push, mut pull)
+    y
+}
+
+/// 声の後ろに雑音と無音を足し、有声・無声・無音の行き来も通す。
+priv fn mixed(f0: f64) -> Vec<f32> {
+    let x = voice(48000, f0, 1.0)
+    let seed: u64 = 12345
+    for i in 0..9600 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        x.push((seed.to_f64() / 2147483648.0 - 0.5).to_f32() * 0.1)
+    }
+    for i in 0..4800 { x.push(0.0) }
+    let tail = voice(24000, f0 * 1.7, 1.0)
+    for i in 0..tail.len() { x.push(tail[i]) }
+    x
+}
+
+priv fn snr_db(x: [f32], y: [f32], lag: u64) -> f64 {
+    let s = 0.0
+    let e = 1.0e-30
+    for i in lag..y.len() {
+        let r = x[i - lag].to_f64()
+        let d = y[i].to_f64() - r
+        s += r * r
+        e += d * d
+    }
+    10.0 * std.f64.log10(s / e)
+}
+
+test "pitch 0・formant 0 は 144 サンプル遅れの入力そのもの(SNR 40dB 以上)" {
+    let c = Changer.new(48000)
+    assert c.latency_samples() == 144
+    for f0 in [85.0f64, 110.0, 220.0, 410.0] {
+        let x = mixed(f0)
+        let y = run(x, 0.0, 0.0, 32)
+        assert snr_db(x, y, 144) >= 40.0
+        // 遅れが申告と違えば 1 サンプルずれた比較で大きく落ちる。
+        assert snr_db(x, y, 143) < 30.0
+        assert snr_db(x, y, 145) < 30.0
+    }
+}
+
+priv fn nccf(y: [f32], from: u64, len: u64, lag: u64) -> f64 {
+    let xy = 0.0
+    let xx = 1.0e-20
+    let yy = 1.0e-20
+    for i in from..from + len {
+        let a = y[i].to_f64()
+        let b = y[i + lag].to_f64()
+        xy += a * b
+        xx += a * a
+        yy += b * b
+    }
+    xy / std.f64.sqrt(xx * yy)
+}
+
+/// 周期は候補全体(40〜1000Hz)から探す。狙いの近くだけを見るとオクターブ違いを見逃す。
+priv fn f0_of(y: [f32]) -> f64 {
+    let score: Vec<f64> = Vec.filled(1202, 0.0)
+    let best = 0.0
+    for lag in 47..=1201 {
+        score[lag] = nccf(y, 24000, 9600, lag)
+        if lag >= 48 && score[lag] > best { best = score[lag] }
+    }
+    for lag in 48..=1200 {
+        let m = score[lag]
+        let l = score[lag - 1]
+        let r = score[lag + 1]
+        if m >= 0.9 * best && m >= l && m >= r {
+            return SR / (lag.to_f64() + 0.5 * (l - r) / (l - 2.0 * m + r))
+        }
+    }
+    0.0
+}
+
+/// Hann 窓をかけた 1 周波数の振幅(dB)。
+priv fn level_at(y: [f32], hz: f64) -> f64 {
+    let n: u64 = 48000
+    let from: u64 = 12000
+    let k = 2.0 * std.f64.cos(std.f64.TAU * hz / SR)
+    let s1 = 0.0
+    let s2 = 0.0
+    for i in 0..n {
+        let w = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * i.to_f64() / n.to_f64())
+        let s = y[from + i].to_f64() * w + k * s1 - s2
+        s2 = s1
+        s1 = s
+    }
+    10.0 * std.f64.log10(std.f64.max(s1 * s1 + s2 * s2 - k * s1 * s2, 1.0e-20))
+}
+
+priv fn model_db(hz: f64, alpha: f64) -> f64 {
+    let w = std.f64.TAU * hz / SR
+    let sum = 0.0
+    for i in 0..3 {
+        let (fc, bw) = formant(i, alpha)
+        let r = std.f64.exp(-std.f64.PI * bw / SR)
+        let c = 2.0 * r * std.f64.cos(std.f64.TAU * fc / SR)
+        let re = 1.0 - c * std.f64.cos(w) + r * r * std.f64.cos(2.0 * w)
+        let im = c * std.f64.sin(w) - r * r * std.f64.sin(2.0 * w)
+        sum -= 10.0 * std.f64.log10(re * re + im * im)
+    }
+    sum
+}
+
+/// 倍音の振幅にいちばん合う共鳴の倍率。倍音の位置だけを見るので、F0 による包絡推定の偏りがない。
+priv fn formant_ratio(y: [f32], f0: f64) -> f64 {
+    let hz: Vec<f64> = []
+    let db: Vec<f64> = []
+    let h = f0
+    while h < 4000.0 {
+        if h > 150.0 {
+            hz.push(h)
+            db.push(level_at(y, h))
+        }
+        h += f0
+    }
+    let best = 1.0e30
+    let at = 1.0
+    for step in 0..=700 {
+        let alpha = 0.5 * std.f64.exp(0.002 * step.to_f64())
+        let diff: Vec<f64> = []
+        let mean = 0.0
+        for i in 0..hz.len() {
+            diff.push(db[i] - model_db(hz[i], alpha))
+            mean += diff[i]
+        }
+        mean /= hz.len().to_f64()
+        let err = 0.0
+        for i in 0..diff.len() { err += (diff[i] - mean) * (diff[i] - mean) }
+        if err < best {
+            best = err
+            at = alpha
+        }
+    }
+    at
+}
+
+priv fn pitch_case(f0: f64, st: f32) needs { std.sys.Stdio } {
+    let y = run(voice(72000, f0, 1.0), st, 0.0, 32)
+    let want = f0 * std.f64.exp2(st.to_f64() / 12.0)
+    let got = f0_of(y)
+    let alpha = formant_ratio(y, got)
+    let f0_err = 100.0 * (got / want - 1.0)
+    let env_err = 100.0 * (alpha - 1.0)
+    std.sys.Stdio.eprintln("f0=$f0 pitch=$st f0_err%=$f0_err formant_err%=$env_err")
+    assert f0_err.abs() <= 1.0
+    assert env_err.abs() <= 4.0
+}
+
+priv fn formant_case(f0: f64, st: f32) needs { std.sys.Stdio } {
+    let y = run(voice(72000, f0, 1.0), 0.0, st, 32)
+    let got = f0_of(y)
+    let alpha = formant_ratio(y, got)
+    let f0_err = 100.0 * (got / f0 - 1.0)
+    let env_err = 100.0 * (alpha / std.f64.exp2(st.to_f64() / 12.0) - 1.0)
+    std.sys.Stdio.eprintln("f0=$f0 formant=$st f0_err%=$f0_err formant_err%=$env_err")
+    assert f0_err.abs() <= 0.5
+    assert env_err.abs() <= 4.0
+}
+
+test "ピッチを変えると F0 は狙いから 1% 以内、共鳴の位置は 4% 以内 (110Hz)" {
+    provide { std.sys.Host } {
+        for st in [-12.0f32, -7.0, -3.0, 3.0, 7.0, 12.0] { pitch_case(BASE_F0, st) }
+    }
+}
+
+test "ピッチを変えると F0 は狙いから 1% 以内、共鳴の位置は 4% 以内 (220Hz)" {
+    provide { std.sys.Host } {
+        for st in [-12.0f32, -7.0, -3.0, 3.0, 7.0, 12.0] { pitch_case(220.0, st) }
+    }
+}
+
+test "フォルマントを変えると共鳴は狙いから 4% 以内、F0 は 0.5% 以内 (110Hz)" {
+    provide { std.sys.Host } {
+        for st in [-7.0f32, -3.0, 3.0, 7.0] { formant_case(BASE_F0, st) }
+    }
+}
+
+test "フォルマントを変えると共鳴は狙いから 4% 以内、F0 は 0.5% 以内 (220Hz)" {
+    provide { std.sys.Host } {
+        for st in [-7.0f32, -3.0, 3.0, 7.0] { formant_case(220.0, st) }
+    }
+}
+
+test "ブロックの切り方で出力は変わらない" {
+    let x = mixed(130.0)
+    for (p, f) in [(0.0f32, 0.0f32), (5.0, -4.0), (-7.0, 6.0), (12.0, 12.0)] {
+        let base = run(x, p, f, 32)
+        for block in [16u64, 128, 512] {
+            let y = run(x, p, f, block)
+            let same = true
+            for i in 0..y.len() {
+                if y[i] != base[i] { same = false }
+            }
+            assert same
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn realtime(mut c: Changer, x: [f32], mut out: [f32]) {
+    let at: u64 = 0
+    while at + out.len() <= x.len() {
+        let k = at / out.len()
+        c.set((k % 25).to_f32() - 12.0, ((k / 25) % 25).to_f32() - 12.0)
+        c.push(x[at..at + out.len()])
+        at += out.len()
+        c.pull(mut out, at.to_f64())
+    }
+}
+
+test "push・set・pull はヒープ確保をしない" {
+    let c = Changer.new(48000)
+    let x = mixed(150.0)
+    let out: Vec<f32> = Vec.filled(32, 0.0)
+    realtime(mut c, x, mut out)
+    assert c.pushed > 80000
+}
+
+test "値を 10ms ごとに乱暴に変えても飛ばず、NaN からは戻る" {
+    for f0 in [95.0f64, 240.0] {
+        let x = mixed(f0)
+        let slope: f32 = 0.0
+        for i in 1..x.len() { slope = std.f32.max(slope, (x[i] - x[i - 1]).abs()) }
+        let c = Changer.new(48000)
+        let out: Vec<f32> = Vec.filled(32, 0.0)
+        let seed: u64 = 7
+        let prev: f32 = 0.0
+        let worst: f32 = 0.0
+        let at: u64 = 0
+        while at + 32 <= x.len() {
+            if at % 480 == 0 {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                let p = (seed / 65536 % 241).to_f32() / 10.0 - 12.0
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                c.set(p, (seed / 65536 % 241).to_f32() / 10.0 - 12.0)
+            }
+            c.push(x[at..at + 32])
+            at += 32
+            c.pull(mut out, at.to_f64())
+            for i in 0..out.len() {
+                worst = std.f32.max(worst, (out[i] - prev).abs())
+                prev = out[i]
+                assert out[i].abs() <= 1.0
+            }
+        }
+        assert worst <= 3.0 * slope
+        let bad: Vec<f32> = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY]
+        c.set(std.f32.NAN, std.f32.INFINITY)
+        c.push(bad)
+        let after: u64 = at + 3
+        for k in 0..64 {
+            c.push(x[0..32])
+            after += 32
+            c.pull(mut out, after.to_f64())
+            for i in 0..out.len() { assert out[i].is_finite() && out[i].abs() <= 1.0 }
+        }
+    }
+}

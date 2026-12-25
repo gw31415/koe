@@ -238,7 +238,9 @@ priv fn Changer.schedule(mut c: Changer, pos: f64) {
         if n != c.used_mark && s - c.s_last > 0.5 * period && pos >= s - pre {
             c.used_mark = n
             c.start_voiced(pos, s)
-        } else if pos >= c.s_last + 1.25 * period - pre {
+        } else if pos >= c.s_last + 1.25 * period - pre || (c.formant == 1.0 && pos >= c.grains[c.newest].fall) {
+            // 有声になった直後は周期の推定が伸びて、前の粒が先に終わることがある。共鳴を変えるときの
+            // 隙間は意図したものなので、そこで継ぐと山が二重になる。
             // マークが間に合わないときは周期どおりに継いで、穴を開けない。
             c.start_voiced(pos, pos + pre)
         }
@@ -288,8 +290,13 @@ priv fn Changer.start_unvoiced(mut c: Changer, pos: f64, planned: f64) {
     c.add(Grain { on: true, onset: std.f64.max(pos - 1.0, s - pre), s, a, speed: f, fall: s + 1.3 * hop - pre, gain: 1.0, cut: true, voiced: false, down: c.ramp_len.to_f64() })
 }
 
-priv fn Changer.add(mut c: Changer, g: Grain) {
+priv fn Changer.add(mut c: Changer, next: Grain) {
     let prev = c.grains[c.newest]
+    let g = next
+    // 前の粒が立ち上がりきる前に下げ始めると、のりしろの和が 1 にならない。
+    if prev.on && prev.cut {
+        g.onset = std.f64.max(g.onset, prev.onset + c.ramp_len.to_f64())
+    }
     // のりしろを相補にする。自然な終わりがずっと先なら重ねたままにする。
     if prev.on && prev.cut && g.onset < prev.fall {
         c.grains[c.newest].fall = g.onset
