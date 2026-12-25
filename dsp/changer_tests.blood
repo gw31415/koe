@@ -266,6 +266,7 @@ test "push・set・pull はヒープ確保をしない" {
 }
 
 test "値を 10ms ごとに乱暴に変えても飛ばず、NaN からは戻る" {
+    provide { std.sys.Host } {
     for f0 in [95.0f64, 240.0] {
         let x = mixed(f0)
         let slope: f32 = 0.0
@@ -292,6 +293,7 @@ test "値を 10ms ごとに乱暴に変えても飛ばず、NaN からは戻る"
                 assert out[i].abs() <= 1.0
             }
         }
+        std.sys.Stdio.eprintln("f0=$f0 max_step/max_input_slope=${worst / slope}")
         assert worst <= 3.0 * slope
         let bad: Vec<f32> = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY]
         c.set(std.f32.NAN, std.f32.INFINITY)
@@ -303,6 +305,7 @@ test "値を 10ms ごとに乱暴に変えても飛ばず、NaN からは戻る"
             c.pull(mut out, after.to_f64())
             for i in 0..out.len() { assert out[i].is_finite() && out[i].abs() <= 1.0 }
         }
+    }
     }
 }
 
