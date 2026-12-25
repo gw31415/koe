@@ -1,0 +1,85 @@
+namespace koe_driver;
+
+fn ticks_per_frame() -> f64 needs { Sys } {
+    let info: Timebase = Timebase { numer: 1u32, denom: 1u32 }
+    let _ = Sys.timebase(mut info)
+    1000000000.0 * info.denom.to_f64() / info.numer.to_f64() / SAMPLE_RATE
+}
+
+pub fn start_io(state: u64, device: u32) -> i32 needs { std.Unsafe, Sys } {
+    if device != OBJ_DEVICE { return ERR_BAD_OBJECT }
+    Sys.lock(state + AT_LOCK)
+    let running: u32 = rd32(state + AT_RUNNING)
+    if running == 0u32 {
+        // 時刻が 0 から数え直しになるので、前回の音が同じ位置に見えないよう消す。
+        let _ = Sys.memset(state + AT_RING, 0i32, RING_FRAMES * 8u64)
+        wrf64(state + AT_TICKS_PER_FRAME, ticks_per_frame())
+        wr64(state + AT_ANCHOR, Sys.now())
+    }
+    wr32(state + AT_RUNNING, running + 1u32)
+    Sys.unlock(state + AT_LOCK)
+    OK
+}
+
+pub fn stop_io(state: u64, device: u32) -> i32 needs { std.Unsafe, Sys } {
+    if device != OBJ_DEVICE { return ERR_BAD_OBJECT }
+    Sys.lock(state + AT_LOCK)
+    let running: u32 = rd32(state + AT_RUNNING)
+    let code: i32 = if running == 0u32 {
+        ERR_ILLEGAL
+    } else {
+        wr32(state + AT_RUNNING, running - 1u32)
+        OK
+    }
+    Sys.unlock(state + AT_LOCK)
+    code
+}
+
+/// 前回値に足し込まず、毎回起点から周期の番号を求めるので誤差が積もらない。
+pub fn zero_time_stamp(state: u64, device: u32, out_sample: u64, out_host: u64, out_seed: u64) -> i32 needs { std.Unsafe, Sys } {
+    if device != OBJ_DEVICE { return ERR_BAD_OBJECT }
+    let anchor: u64 = rd64(state + AT_ANCHOR)
+    let per_period: f64 = rdf64(state + AT_TICKS_PER_FRAME) * ZERO_PERIOD.to_f64()
+    if per_period <= 0.0 { return ERR_ILLEGAL }
+    let periods: u64 = (Sys.now().wrapping_sub(anchor).to_f64() / per_period).to_u64()
+    wrf64(out_sample, periods.wrapping_mul(ZERO_PERIOD).to_f64())
+    wr64(out_host, anchor.wrapping_add((periods.to_f64() * per_period).to_u64()))
+    wr64(out_seed, 1u64)
+    OK
+}
+
+/// 1 語に「何周目か」と標本を詰める。読み手は周が合うときだけ使うので、書かれていない所や
+/// 古い周は無音になり、書き手と読み手の間に順序の約束も要らない。
+@overflow(wrap)
+fn transfer(state: u64, write: bool, first: i64, frames: u32, buffer: u64) needs { std.Unsafe } {
+    let count: u64 = if frames.to_u64() < RING_FRAMES { frames.to_u64() } else { RING_FRAMES }
+    for i in 0u64..count {
+        let t: i64 = first + i.to_i64()
+        let at: u64 = buffer + i * 4u64
+        if t >= 0i64 {
+            let time: u64 = t.to_u64()
+            let slot: u64 = state + AT_RING + (time & (RING_FRAMES - 1u64)) * 8u64
+            let lap: u64 = (time / RING_FRAMES) & 0xFFFF_FFFFu64
+            if write {
+                wr64(slot, (lap << 32) | rd32(at).to_u64())
+            } else {
+                let word: u64 = rd64(slot)
+                wr32(at, if word >> 32 == lap { word.to_u32() } else { 0u32 })
+            }
+        } else if !write {
+            wr32(at, 0u32)
+        }
+    }
+}
+
+/// `cycle` は AudioServerPlugInIOCycleInfo。mInputTime は 80、mOutputTime は 144 バイト目。
+pub fn do_io(state: u64, device: u32, operation: u32, frames: u32, cycle: u64, buffer: u64) -> i32 needs { std.Unsafe } {
+    if device != OBJ_DEVICE { return ERR_BAD_OBJECT }
+    if cycle == 0u64 || buffer == 0u64 { return ERR_ILLEGAL }
+    if operation == OP_WRITE_MIX {
+        transfer(state, true, rdf64(cycle + 144u64).to_i64(), frames, buffer)
+    } else if operation == OP_READ_INPUT {
+        transfer(state, false, rdf64(cycle + 80u64).to_i64(), frames, buffer)
+    }
+    OK
+}

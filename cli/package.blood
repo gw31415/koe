@@ -1,0 +1,36 @@
+/// `koe`: マイクの声を変えて仮想デバイス Koe へ書く実行ファイル。
+Package {
+    name: "koe"
+    entry: "koe.main"
+    deps: [
+        Dep { name: "dsp", source: .Path { path: "../dsp" }, caps: [.Env, .Fs, .Stdio] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "@indirect",
+            "koe_*",
+            "AudioDevice*",
+            "AudioObject*",
+            "CFStringGetCString",
+            "CFRelease",
+            "calloc",
+            "close",
+            "confstr",
+            "flock",
+            "free",
+            "ftruncate",
+            "rmdir",
+            "unlink",
+            "mach_absolute_time",
+            "mach_timebase_info",
+            "memset",
+            "mkdir",
+            "mmap",
+            "usleep",
+        ]
+        macos: Link {
+            c_sources: ["shim.c"]
+            frameworks: ["CoreAudio", "CoreFoundation"]
+        }
+    }
+}

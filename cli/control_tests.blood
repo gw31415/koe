@@ -1,0 +1,78 @@
+namespace koe;
+
+priv fn parsed(a: [str]) -> str {
+    try {
+        let args = parse_args(a)?
+        "${args.pitch ?? 99.0} ${args.formant ?? 99.0} ${args.help}"
+    } catch {
+        BadArgs { line } => line
+    }
+}
+
+test "引数" {
+    let none: Vec<str> = []
+    assert parsed(none) == "99.0 99.0 false"
+    assert parsed(["--pitch", "4", "--formant", "-2.5"]) == "4.0 -2.5 false"
+    assert parsed(["--formant", "12"]) == "99.0 12.0 false"
+    assert parsed(["--pitch", "-12"]) == "-12.0 99.0 false"
+    assert parsed(["--help"]) == "99.0 99.0 true"
+    assert parsed(["--pitch", "12.01"]) == "--pitch は -12 から +12 までです: 12.01"
+    assert parsed(["--formant", "x"]) == "--formant は数ではありません: x"
+    assert parsed(["--pitch", "nan"]) == "--pitch は数ではありません: nan"
+    assert parsed(["--pitch", "inf"]) != "99.0 99.0 false"
+    assert parsed(["--pitch"]) == "--pitch に値がありません"
+    assert parsed(["4"]) == "知らない引数です: 4(--help で使い方)"
+}
+
+test "値の表示" {
+    assert signed(4.0) == "+4"
+    assert signed(-2.5) == "-2.5"
+    assert signed(0.0) == "0"
+    assert signed(0.05) == "+0.05"
+    assert signed(-11.25) == "-11.25"
+}
+
+extern service Cleanup {
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink";
+    fn rmdir(path: std.ffi.CStr) -> i32 = "rmdir";
+}
+
+priv fn remove_state(dir: str) needs { Cleanup } {
+    provide { std.mem.Arena } {
+        for name in ["$dir/setup", "$dir/state"] {
+            let _ = Cleanup.unlink(std.ffi.CStr.from_str(name) ?? c"")
+        }
+        let _ = Cleanup.rmdir(std.ffi.CStr.from_str(dir) ?? c"")
+    }
+}
+
+priv fn double_start() needs { Libc, Heap, Atom, Cleanup, std.Unsafe } fails { ControlFailed } {
+    // 本物の koe と混ざらないよう、試験ごとの場所を使う。
+    let dir = "${state_dir()}-test-${Libc.now()}"
+    let first = attach(dir, Args { pitch: .Some(4.0), formant: .Some(2.0) })?
+    assert first.runner
+    assert values_line(first.control) == "ピッチ +4 / フォルマント +2(半音)"
+
+    let second = attach(dir, Args { formant: .Some(-3.0) })?
+    assert !second.runner
+    // 動いている側の値が変わり、省いた方はそのまま。
+    assert values_line(first.control) == "ピッチ +4 / フォルマント -3(半音)"
+
+    let third = attach(dir, Args {})?
+    assert !third.runner
+    assert values_line(third.control) == "ピッチ +4 / フォルマント -3(半音)"
+
+    let _ = Libc.close(second.fd)
+    let _ = Libc.close(third.fd)
+    let _ = Libc.close(first.fd)
+    // 前の値が残っていても、次に動く側は省いた方を 0 にする。
+    let again = attach(dir, Args { pitch: .Some(1.5) })?
+    assert again.runner
+    assert values_line(again.control) == "ピッチ +1.5 / フォルマント 0(半音)"
+    let _ = Libc.close(again.fd)
+    remove_state(dir)
+}
+
+test "二重起動は値だけを渡す" {
+    provide { std.Unsafe } { provide { Libc, Heap, Atom, Cleanup } { double_start()? } }
+}

@@ -1,0 +1,232 @@
+namespace koe;
+
+const W_DEFAULT: u64 = 0
+const W_PRESENT: u64 = 8
+const W_STARTS: u64 = 16
+const W_STOPS: u64 = 24
+/// 登録された通知の番地。0 なら未登録。
+const W_SYSTEM_FLAG: u64 = 200
+const W_MIC_FLAG: u64 = 208
+const W_MIC_WATCHED: u64 = 216
+const W_READS: u64 = 224
+const W_USB_RATE: u64 = 232
+const W_FAIL: u64 = 240
+/// `start` が共有の領域に置いておく、遅れの件数(値は 6700µs)と「音が届いた」印。
+const W_STATS: u64 = 248
+const W_HEARD: u64 = 256
+const W_DECLARED: u64 = 264
+
+const HAS_BUILTIN: u64 = 1
+const HAS_USB: u64 = 2
+const HAS_KOE: u64 = 4
+
+const ID_BLACKHOLE: u32 = 10
+const ID_BUILTIN: u32 = 11
+const ID_USB: u32 = 12
+const ID_KOE: u32 = 13
+const ID_AGGREGATE: u32 = 14
+
+priv fn buffer_word(world: u64, device: u32) -> u64 {
+    world + 64 + device.to_u64() * 8
+}
+
+priv fn fake_device(id: u32, move name: str, move uid: str, transport: u32, inputs: u32, outputs: u32) -> Device {
+    Device { id, name, uid, transport, inputs, outputs }
+}
+
+/// `world` の語を書き換えて、挿し抜きと既定の変更を起こす。
+layer Audio.Fake(world: u64): Audio needs { std.Unsafe } {
+    fn watch(changed: u64) { wr64(world + W_SYSTEM_FLAG, changed) }
+    fn watch_mic(device: u32, changed: u64) {
+        wr64(world + W_MIC_FLAG, changed)
+        wr64(world + W_MIC_WATCHED, device.to_u64())
+    }
+    fn unwatch_mic(_device: u32, _changed: u64) {
+        wr64(world + W_MIC_FLAG, 0)
+        wr64(world + W_MIC_WATCHED, 0)
+    }
+    fn devices() -> Vec<Device> {
+        wr64(world + W_READS, rd64(world + W_READS) + 1)
+        let has = rd64(world + W_PRESENT)
+        let out: Vec<Device> = []
+        out.push(fake_device(ID_BLACKHOLE, "BlackHole 2ch", "BlackHole2ch_UID", TRANSPORT_VIRTUAL, 1, 1))
+        out.push(fake_device(ID_AGGREGATE, "機器セット", "agg", TRANSPORT_AGGREGATE, 1, 1))
+        if has & HAS_BUILTIN != 0 { out.push(fake_device(ID_BUILTIN, "内蔵マイク", "BuiltInMicrophoneDevice", TRANSPORT_BUILTIN, 1, 0)) }
+        if has & HAS_USB != 0 { out.push(fake_device(ID_USB, "USB マイク", "usb", 0x75736220, 1, 0)) }
+        if has & HAS_KOE != 0 { out.push(fake_device(ID_KOE, "Koe", "Koe_UID", TRANSPORT_VIRTUAL, 1, 1)) }
+        out
+    }
+    fn default_input() -> u32 { rd64(world + W_DEFAULT).to_u32() }
+    fn sample_rate(device: u32) -> f64 { if device == ID_USB { rd64(world + W_USB_RATE).to_f64() } else { 48000.0 } }
+    fn buffer_range(_device: u32) -> (u32, u32) { (15, 4096) }
+    fn buffer_frames(device: u32) -> u32 { rd64(buffer_word(world, device)).to_u32() }
+    fn set_buffer_frames(device: u32, frames: u32) { wr64(buffer_word(world, device), frames.to_u64()) }
+    fn start(mic: u32, out: u32, link: u64, _engine: u64) -> Option<Running> {
+        if rd64(world + W_FAIL) != 0 { return .None }
+        wr64(world + W_STARTS, rd64(world + W_STARTS) + 1)
+        let stats = rd64(world + W_STATS)
+        for i in 0..stats {
+            wr64(link + L_STATS + i * 8, 6700)
+        }
+        wr64(link + L_STAT_COUNT, stats)
+        wr64(link + L_HEARD, rd64(world + W_HEARD))
+        .Some(Running { mic, out, mic_proc: 1, out_proc: 2, link })
+    }
+    fn stop(_running: Running) { wr64(world + W_STOPS, rd64(world + W_STOPS) + 1) }
+    fn alive(device: u32) -> bool {
+        let has = rd64(world + W_PRESENT)
+        if device == ID_USB { has & HAS_USB != 0 } else if device == ID_KOE { has & HAS_KOE != 0 } else { true }
+    }
+    fn reported(_device: u32, _input: bool) -> Reported {
+        Reported { latency: 0, safety: 50, stream: rd64(world + W_DECLARED).to_u32() }
+    }
+}
+
+/// マイクが届き続けていることにして 1 回見る。
+priv fn tick(mut s: Supervisor) -> State needs { Audio, Libc, Boot, Atom, std.Unsafe } {
+    if s.running { Atom.add(s.link + L_BLOCKS, 1) }
+    s.tick()
+}
+
+/// 装置の一覧や既定の入力を変え、登録されていれば通知する。
+priv fn plug(world: u64, present: u64, default_input: u32) needs { std.Unsafe, Atom } {
+    wr64(world + W_PRESENT, present)
+    wr64(world + W_DEFAULT, default_input.to_u64())
+    let flag = rd64(world + W_SYSTEM_FLAG)
+    if flag != 0 { Atom.store(flag, 1) }
+}
+
+priv fn new_world() -> u64 needs { std.Unsafe, Libc } {
+    let world = Libc.calloc(1, 4096)
+    wr64(world + W_DEFAULT, ID_BLACKHOLE.to_u64())
+    wr64(world + W_PRESENT, HAS_BUILTIN | HAS_KOE)
+    wr64(world + W_USB_RATE, 44100)
+    for device in [ID_BUILTIN, ID_USB, ID_KOE] {
+        wr64(buffer_word(world, device), 512)
+    }
+    world
+}
+
+priv fn new_supervisor() -> Supervisor needs { std.Unsafe, Libc } {
+    let link = Libc.calloc(1, LINK_BYTES)
+    let engine = Libc.calloc(1, std.mem.size_of<Engine>())
+    Supervisor.new(link, engine, Libc.calloc(1, 16), 24000000.0, Libc.calloc(1, 8))
+}
+
+priv fn follows_devices(world: u64) needs { Audio, Libc, Boot, Atom, std.Unsafe } {
+    let s = new_supervisor()
+    s.watch()
+    // 既定が仮想なら内蔵マイク。32 フレームにする。
+    assert tick(mut s) == .Started
+    assert s.run.mic == ID_BUILTIN && s.run.out == ID_KOE
+    assert rd64(world + W_MIC_WATCHED) == ID_BUILTIN.to_u64()
+    assert Audio.buffer_frames(ID_BUILTIN) == 32 && Audio.buffer_frames(ID_KOE) == 32
+
+    // 通知が無ければ、装置は読み直さない。
+    let reads = rd64(world + W_READS)
+    for _ in 0..50 { assert tick(mut s) == .Running }
+    assert rd64(world + W_READS) == reads
+
+    // 実物の USB マイクが既定になったら繋ぎ直し、前の装置は元に戻す。
+    plug(world, HAS_BUILTIN | HAS_USB | HAS_KOE, ID_USB)
+    assert tick(mut s) == .Started
+    assert rd64(world + W_READS) == reads + 1
+    assert s.run.mic == ID_USB && s.rate == 44100
+    assert Audio.buffer_frames(ID_BUILTIN) == 512
+
+    // マイクの標本化周波数の通知。
+    wr64(world + W_USB_RATE, 16000)
+    assert tick(mut s) == .Running && s.rate == 44100
+    Atom.store(rd64(world + W_MIC_FLAG), 1)
+    assert tick(mut s) == .Started && s.rate == 16000
+
+    // 抜けたら内蔵へ戻る。
+    plug(world, HAS_BUILTIN | HAS_KOE, ID_BLACKHOLE)
+    assert tick(mut s) == .Started
+    assert s.run.mic == ID_BUILTIN
+
+    // 使えるマイクが無ければ止めて待つ。
+    plug(world, HAS_KOE, ID_BLACKHOLE)
+    assert tick(mut s) == .Waiting
+    assert !s.running && rd64(world + W_MIC_WATCHED) == 0
+    assert tick(mut s) == .Waiting
+    plug(world, HAS_BUILTIN | HAS_KOE, ID_BLACKHOLE)
+    assert tick(mut s) == .Started
+
+    plug(world, HAS_BUILTIN, ID_BLACKHOLE)
+    assert tick(mut s) == .NoKoe
+    assert !s.running
+    assert rd64(world + W_STARTS) == rd64(world + W_STOPS)
+    assert Audio.buffer_frames(ID_BUILTIN) == 512
+}
+
+priv fn retries(world: u64) needs { Audio, Libc, Boot, Atom, std.Unsafe } {
+    let s = new_supervisor()
+    wr64(world + W_FAIL, 1)
+    assert s.tick() == .Waiting
+    wr64(world + W_FAIL, 0)
+    for _ in 0..9 { assert s.tick() == .Waiting }
+    assert rd64(world + W_READS) == 1
+    assert s.tick() == .Started
+}
+
+test "始められなければ、通知が無くても 1 秒後にもう一度試す" {
+    provide { std.Unsafe } { provide { Libc, Atom, Boot } {
+        let world = new_world()
+        provide { Audio.Fake(world) } { retries(world) }
+    } }
+}
+
+test "既定の入力の変更と抜き差しに付いていき、装置は元に戻す" {
+    provide { std.Unsafe } { provide { Libc, Atom, Boot } {
+        let world = new_world()
+        provide { Audio.Fake(world) } { follows_devices(world) }
+    } }
+}
+
+priv fn grows_buffers() needs { Audio, Libc, Boot, Atom, std.Unsafe } {
+    let s = new_supervisor()
+    let _ = tick(mut s)
+    // 動き出し直後のぶんは数えない。
+    Atom.add(s.link + L_OVERLOADS, 1)
+    for _ in 0..15 { let _ = tick(mut s) }
+    assert Audio.buffer_frames(ID_KOE) == 32
+    Atom.add(s.link + L_OVERLOADS, 1)
+    let _ = tick(mut s)
+    assert Audio.buffer_frames(ID_KOE) == 64 && Audio.buffer_frames(ID_BUILTIN) == 64
+    // 1 秒は続けて倍にしない。
+    Atom.add(s.link + L_OVERLOADS, 1)
+    let _ = tick(mut s)
+    assert Audio.buffer_frames(ID_KOE) == 64
+    for _ in 0..15 { let _ = tick(mut s) }
+    Atom.add(s.link + L_OVERLOADS, 1)
+    let _ = tick(mut s)
+    assert Audio.buffer_frames(ID_KOE) == 128
+    s.stop()
+    assert Audio.buffer_frames(ID_KOE) == 512 && Audio.buffer_frames(ID_BUILTIN) == 512
+}
+
+test "間に合わないときはバッファを倍にする" {
+    provide { std.Unsafe } { provide { Libc, Atom, Boot } {
+        let world = new_world()
+        provide { Audio.Fake(world) } { grows_buffers() }
+    } }
+}
+
+priv fn restarts_when_silent(world: u64) needs { Audio, Libc, Boot, Atom, std.Unsafe } {
+    let s = new_supervisor()
+    let _ = s.tick()
+    let restarted = 0u64
+    for _ in 0..25 {
+        if s.tick() == .Started { restarted += 1 }
+    }
+    assert restarted == 1
+    assert rd64(world + W_STARTS) == 2
+}
+
+test "コールバックが 2 秒来なければ繋ぎ直す" {
+    provide { std.Unsafe } { provide { Libc, Atom, Boot } {
+        let world = new_world()
+        provide { Audio.Fake(world) } { restarts_when_silent(world) }
+    } }
+}

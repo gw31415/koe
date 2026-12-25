@@ -1,0 +1,82 @@
+namespace koe_driver;
+
+pub const OBJ_PLUGIN: u32 = 1
+pub const OBJ_DEVICE: u32 = 2
+pub const OBJ_STREAM_IN: u32 = 3
+pub const OBJ_STREAM_OUT: u32 = 4
+
+pub const OK: i32 = 0i32
+pub const ERR_BAD_OBJECT: i32 = 0x216F626Ai32
+pub const ERR_BAD_SIZE: i32 = 0x2173697Ai32
+pub const ERR_UNKNOWN_PROPERTY: i32 = 0x77686F3Fi32
+pub const ERR_ILLEGAL: i32 = 0x6E6F7065i32
+pub const ERR_UNSUPPORTED: i32 = 0x756E6F70i32
+pub const ERR_FORMAT: i32 = 0x21646174i32
+pub const E_NOINTERFACE: i32 = -2147483644i32
+
+pub const SCOPE_GLOBAL: u32 = 0x676C6F62u32
+pub const SCOPE_INPUT: u32 = 0x696E7074u32
+pub const SCOPE_OUTPUT: u32 = 0x6F757470u32
+
+pub const OP_READ_INPUT: u32 = 0x72656164u32
+pub const OP_WRITE_MIX: u32 = 0x72697465u32
+
+pub const SAMPLE_RATE: f64 = 48000.0
+/// リングの長さ。2 のべき乗でないと slot の計算が壊れる。
+pub const RING_FRAMES: u64 = 65536
+/// リングの約数。HAL の下限 10923 より大きい。
+pub const ZERO_PERIOD: u64 = 16384
+
+// 状態ブロックの配置(バイト)。
+pub const AT_VTABLE_PTR: u64 = 0
+pub const AT_REFS: u64 = 8
+pub const AT_LOCK: u64 = 12
+pub const AT_HOST: u64 = 16
+pub const AT_RUNNING: u64 = 24
+pub const AT_ACTIVE_IN: u64 = 28
+pub const AT_ACTIVE_OUT: u64 = 32
+pub const AT_ANCHOR: u64 = 40
+pub const AT_TICKS_PER_FRAME: u64 = 48
+pub const AT_NOTIFY_ADDR: u64 = 64
+pub const AT_VTABLE: u64 = 128
+pub const AT_RING: u64 = 4096
+pub const STATE_BYTES: u64 = 528384
+
+@repr(C) @derive(Copy)
+pub struct Address {
+    selector: u32
+    scope: u32
+    element: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct Uuid {
+    lo: u64
+    hi: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct Timebase {
+    numer: u32
+    denom: u32
+}
+
+pub extern service Sys {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn memset(dst: u64, byte: i32, n: u64) -> u64 = "memset";
+    fn now() -> u64 = "mach_absolute_time";
+    fn timebase(mut info: Timebase) -> i32 = "mach_timebase_info";
+    fn lock(at: u64) = "os_unfair_lock_lock";
+    fn unlock(at: u64) = "os_unfair_lock_unlock";
+}
+
+pub extern service Cf {
+    fn string(alloc: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    fn equal(a: u64, b: u64) -> u8 = "CFEqual";
+    fn release(obj: u64) = "CFRelease";
+    fn uuid_bytes(uuid: u64) -> Uuid = "CFUUIDGetUUIDBytes";
+}
+
+pub extern service Host {
+    @indirect fn properties_changed(fp: u64, host: u64, object: u32, count: u32, addresses: u64) -> i32;
+}

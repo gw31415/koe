@@ -1,0 +1,73 @@
+namespace koe;
+
+/// `nth` 回目の接続で Ctrl-C を送る。受け口はそのときには開いている必要がある。
+layer Audio.Interrupted(world: u64, nth: u64): Audio needs { Audio, std.sys.Signals.TestControl, std.Unsafe } {
+    fn watch_mic(device: u32, changed: u64) {
+        Audio.watch_mic(device, changed)
+        if rd64(world + 16) == nth { std.sys.Signals.TestControl.inject(.Int) }
+    }
+    ..
+}
+
+priv fn serve_once() -> str needs { std.Unsafe, Libc, Atom, Boot, Audio, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Signals } {
+    let control = Libc.calloc(1, 16)
+    Atom.store(control, std.f32.to_bits(4.0).to_u64())
+    Atom.store(control + 8, std.f32.to_bits(2.0).to_u64())
+    assert serve(control) == 0
+    std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+}
+
+priv fn count(text: str, part: str) -> u64 {
+    let n: u64 = 0
+    for line in std.text.split_views(text, "\n") {
+        if line == part { n += 1 }
+    }
+    n
+}
+
+const HEAD: str = "入力: 内蔵マイク\n出力: Koe\nピッチ +4 / フォルマント +2(半音)\n"
+
+/// 繋ぎ直しを 2 回はさんで、3 回目の接続で止める(5 秒ぶん)。
+priv fn session(world: u64, heard: u64, declared: u64) -> str needs { std.Unsafe, Libc, Atom, Boot } {
+    wr64(world + 248, 100)
+    wr64(world + 256, heard)
+    wr64(world + 264, declared)
+    provide { Audio.Fake(world) } {
+        provide { std.sys.Signals.Test } {
+            provide { Audio.Interrupted(world, 3), std.sys.Stdio.Capture } {
+                let out = serve_once()
+                // Ctrl-C で止めて、装置は元の値に戻る。
+                assert rd64(world + 16) == 3 && rd64(world + 24) == 3
+                assert Audio.buffer_frames(11) == 512 && Audio.buffer_frames(13) == 512
+                out
+            }
+        }
+    }
+}
+
+test "起動の文は遅れを 2 つに分け、全部 0 なら許可の案内を 1 度だけ出す" {
+    provide { std.Unsafe } { provide { Libc, Atom, Boot } {
+        let out = session(new_world(), 0, 2399)
+        // (50 + 2399) / 48000 = 51.0ms
+        assert out.starts_with("${HEAD}遅れ: koe 6.7ms(実測) + マイク自体 51.0ms(装置の申告)\n${SLOW_MIC}\n")
+        assert count(out, SILENT) == 1
+    } }
+}
+
+test "音が届いていて申告が短ければ、案内も注意も出さない" {
+    provide { std.Unsafe } { provide { Libc, Atom, Boot } {
+        let out = session(new_world(), 1, 0)
+        assert out.starts_with("${HEAD}遅れ: koe 6.7ms(実測) + マイク自体 1.0ms(装置の申告)\n${HEAD}")
+        assert count(out, SILENT) == 0 && count(out, SLOW_MIC) == 0
+    } }
+}
+
+test "遅れの行" {
+    let measured = Latency { count: 94, median_ms: 6.662, p95_ms: 7.0, max_ms: 7.0 }
+    let silent = Latency { count: 0, median_ms: 0.0, p95_ms: 0.0, max_ms: 0.0 }
+    assert report_line(14, measured, 51.02) is .None
+    assert (report_line(15, measured, 10.0) ?? "") == "遅れ: koe 6.7ms(実測) + マイク自体 10.0ms(装置の申告)"
+    assert (report_line(15, measured, 10.1) ?? "") == "遅れ: koe 6.7ms(実測) + マイク自体 10.1ms(装置の申告)\n${SLOW_MIC}"
+    assert report_line(15, silent, 1.0) is .None
+    assert (report_line(18, silent, 1.0) ?? "") == "遅れ: koe 未測定 + マイク自体 1.0ms(装置の申告)"
+}

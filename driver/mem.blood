@@ -1,0 +1,9 @@
+namespace koe_driver;
+
+pub fn rd32(at: u64) -> u32 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).read() }
+pub fn rd64(at: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).read() }
+pub fn rdf64(at: u64) -> f64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f64>(at).read() }
+pub fn wr8(at: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(at).write(v) }
+pub fn wr32(at: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).write(v) }
+pub fn wr64(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
+pub fn wrf64(at: u64, v: f64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f64>(at).write(v) }

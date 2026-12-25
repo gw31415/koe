@@ -1,0 +1,82 @@
+/// CoreAudio が呼ぶ関数。引数のうち番地のものは u64 で受ける。
+namespace koe;
+
+/// AudioTimeStamp の mHostTime と mFlags の位置。
+const TS_HOST: u64 = 8
+const TS_FLAGS: u64 = 56
+const HOST_VALID: u32 = 2
+
+priv fn host_time(at: u64, fallback: u64) -> u64 needs { std.Unsafe } {
+    if at == 0 || rd32(at + TS_FLAGS) & HOST_VALID == 0 { return fallback }
+    rd64(at + TS_HOST)
+}
+
+/// AudioBufferList の先頭のバッファを (チャンネル数, フレーム数, 中身) にする。無ければフレーム数 0。
+priv fn first_buffer(list: u64) -> (u64, u64, u64) needs { std.Unsafe } {
+    if list == 0 || rd32(list) == 0 { return (0, 0, 0) }
+    let channels = rd32(list + 8).to_u64()
+    let bytes = rd32(list + 12).to_u64()
+    let data = rd64(list + 16)
+    if channels == 0 || data == 0 { return (0, 0, 0) }
+    (channels, bytes / (4 * channels), data)
+}
+
+@c_fn("koe_mic_proc")
+pub fn koe_mic_proc(_device: u32, now: u64, input: u64, input_time: u64, _output: u64, _output_time: u64, link: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Atom } {
+            let (channels, frames, data) = first_buffer(input)
+            let at = host_time(now, 0)
+            let taken = host_time(input_time, at)
+            mic_block(link, data, channels, frames, taken, at)
+        }
+    }
+    0i32
+}
+
+@c_fn("koe_out_proc")
+pub fn koe_out_proc(_device: u32, now: u64, _input: u64, _input_time: u64, output: u64, output_time: u64, mut e: Engine) -> i32 {
+    provide { std.Unsafe } {
+        provide { Atom } {
+            let (channels, frames, data) = first_buffer(output)
+            let at = host_time(now, 0)
+            let first = host_time(output_time, at)
+            if frames > 0 && frames <= MAX_OUT {
+                out_block(mut e, frames, first, at)
+                for i in 0..frames {
+                    let v = e.scratch[i & 4095]
+                    for c in 0..channels {
+                        wrf32(data + (i * channels + c) * 4, v)
+                    }
+                }
+            }
+        }
+    }
+    0i32
+}
+
+/// kAudioDeviceProcessorOverload の通知。
+@c_fn("koe_overload")
+pub fn koe_overload(_object: u32, _count: u32, _addresses: u64, link: u64) -> i32 {
+    provide { Atom } { Atom.add(link + L_OVERLOADS, 1) }
+    0i32
+}
+
+/// 装置の一覧などが変わった通知。読み直しは主スレッドがする。
+@c_fn("koe_changed")
+pub fn koe_changed(_object: u32, _count: u32, _addresses: u64, changed: u64) -> i32 {
+    provide { Atom } { Atom.store(changed, 1) }
+    0i32
+}
+
+@c_fn("koe_engine_init")
+pub fn koe_engine_init(link: u64, control: u64, ticks_per_second: f64, mic_rate: u32, mut e: Engine) {
+    e = Engine.new(link, control, ticks_per_second, mic_rate)
+}
+
+/// 主スレッドが番地しか持たない状態を組み立てるための口。
+pub extern service Boot {
+    @indirect fn engine_init(fp: u64, link: u64, control: u64, ticks_per_second: f64, mic_rate: u32, engine: u64);
+    @c_symbol("koe_engine_init")
+    fn engine_init_fn() -> std.ffi.CFn<fn(u64, u64, f64, u32, mut Engine) -> ()>;
+}

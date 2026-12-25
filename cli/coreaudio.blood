@@ -1,0 +1,255 @@
+namespace koe;
+
+const SYSTEM: u32 = 1
+const SCOPE_GLOBAL: u32 = 0x676C6F62
+const SCOPE_INPUT: u32 = 0x696E7074
+const SCOPE_OUTPUT: u32 = 0x6F757470
+const P_DEVICES: u32 = 0x64657623
+const P_DEFAULT_INPUT: u32 = 0x64496E20
+const P_RUN_LOOP: u32 = 0x726E6C70
+const P_NAME: u32 = 0x6C6E616D
+const P_UID: u32 = 0x75696420
+const P_TRANSPORT: u32 = 0x7472616E
+const P_STREAMS: u32 = 0x73746D23
+const P_RATE: u32 = 0x6E737274
+const P_BUFFER: u32 = 0x6673697A
+const P_BUFFER_RANGE: u32 = 0x66737A23
+const P_ALIVE: u32 = 0x6C69766E
+const P_LATENCY: u32 = 0x6C746E63
+const P_SAFETY: u32 = 0x73616674
+const P_OVERLOAD: u32 = 0x6F766572
+const UTF8: u32 = 0x08000100
+
+@repr(C) @derive(Copy)
+pub struct PropertyAddress {
+    selector: u32
+    scope: u32
+    element: u32
+}
+
+pub extern service Ca {
+    fn size(object: u32, mut address: PropertyAddress, qualifier_size: u32, qualifier: u64, out_size: u64) -> i32 = "AudioObjectGetPropertyDataSize";
+    fn get(object: u32, mut address: PropertyAddress, qualifier_size: u32, qualifier: u64, io_size: u64, out: u64) -> i32 = "AudioObjectGetPropertyData";
+    fn set(object: u32, mut address: PropertyAddress, qualifier_size: u32, qualifier: u64, size: u32, data: u64) -> i32 = "AudioObjectSetPropertyData";
+    fn add_listener(object: u32, mut address: PropertyAddress, proc: u64, client: u64) -> i32 = "AudioObjectAddPropertyListener";
+    fn remove_listener(object: u32, mut address: PropertyAddress, proc: u64, client: u64) -> i32 = "AudioObjectRemovePropertyListener";
+    fn create_proc(device: u32, proc: u64, client: u64, out_id: u64) -> i32 = "AudioDeviceCreateIOProcID";
+    fn destroy_proc(device: u32, id: u64) -> i32 = "AudioDeviceDestroyIOProcID";
+    fn device_start(device: u32, id: u64) -> i32 = "AudioDeviceStart";
+    fn device_stop(device: u32, id: u64) -> i32 = "AudioDeviceStop";
+    fn string_get(string: u64, buffer: u64, size: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    fn release(object: u64) = "CFRelease";
+}
+
+pub extern service Procs {
+    @c_symbol("koe_mic_proc")
+    fn mic() -> std.ffi.CFn<fn(u32, u64, u64, u64, u64, u64, u64) -> i32>;
+    @c_symbol("koe_out_proc")
+    fn out() -> std.ffi.CFn<fn(u32, u64, u64, u64, u64, u64, mut Engine) -> i32>;
+    @c_symbol("koe_overload")
+    fn overload() -> std.ffi.CFn<fn(u32, u32, u64, u64) -> i32>;
+    @c_symbol("koe_changed")
+    fn changed() -> std.ffi.CFn<fn(u32, u32, u64, u64) -> i32>;
+}
+
+/// 属性の読み書きに使う 1 枚。先頭 8 バイトは大きさ、残りが値。主スレッドだけが使う。
+const BOX_BYTES: u64 = 4096
+const BOX_DATA: u64 = 8
+
+priv fn address(selector: u32, scope: u32) -> PropertyAddress {
+    PropertyAddress { selector, scope, element: 0 }
+}
+
+/// 値を `scratch` の値の場所へ読み、バイト数を返す。失敗は 0。
+/// 大きめの場所を渡すと断る属性(既定の装置など)があるので、大きさを聞いてから読む。
+priv fn read(scratch: u64, object: u32, selector: u32, scope: u32) -> u32 needs { std.Unsafe, Ca } {
+    let a = address(selector, scope)
+    wr32(scratch, 0)
+    wr64(scratch + BOX_DATA, 0)
+    if Ca.size(object, mut a, 0, 0, scratch) != 0 { return 0 }
+    wr32(scratch, std.num.min(rd32(scratch), (BOX_BYTES - BOX_DATA).to_u32()))
+    if Ca.get(object, mut a, 0, 0, scratch, scratch + BOX_DATA) != 0 { return 0 }
+    rd32(scratch)
+}
+
+priv fn read_u32(scratch: u64, object: u32, selector: u32, scope: u32) -> u32 needs { std.Unsafe, Ca } {
+    if read(scratch, object, selector, scope) < 4 { return 0 }
+    rd32(scratch + BOX_DATA)
+}
+
+priv fn read_text(scratch: u64, object: u32, selector: u32) -> str needs { std.Unsafe, Ca } {
+    if read(scratch, object, selector, SCOPE_GLOBAL) != 8 { return "" }
+    let text = rd64(scratch + BOX_DATA)
+    if text == 0 { return "" }
+    let at = scratch + 1024
+    let ok = Ca.string_get(text, at, 1024, UTF8)
+    Ca.release(text)
+    if ok == 0 { return "" }
+    let out: Vec<u8> = []
+    for i in 0..1024 {
+        let c = std.ffi.MutPtr.from_raw<u8>(at + i).read()
+        if c == 0 { break }
+        out.push(c)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn count_of(scratch: u64, object: u32, selector: u32, scope: u32) -> u32 needs { std.Unsafe, Ca } {
+    let a = address(selector, scope)
+    wr32(scratch, 0)
+    if Ca.size(object, mut a, 0, 0, scratch) != 0 { return 0 }
+    rd32(scratch) / 4
+}
+
+priv fn transport_and_name(at: u64, id: u32) -> Device needs { std.Unsafe, Ca } {
+    Device {
+        id,
+        name: read_text(at, id, P_NAME),
+        uid: read_text(at, id, P_UID),
+        transport: read_u32(at, id, P_TRANSPORT, SCOPE_GLOBAL),
+        inputs: count_of(at, id, P_STREAMS, SCOPE_INPUT),
+        outputs: count_of(at, id, P_STREAMS, SCOPE_OUTPUT),
+    }
+}
+
+/// HAL の通知と値の更新を、このプロセスのランループ(回していない)ではなく HAL の側で行わせる。
+pub fn use_own_notification_thread() needs { std.Unsafe, Libc, Ca, Heap } {
+    let at = Libc.calloc(1, BOX_BYTES)
+    let a = address(P_RUN_LOOP, SCOPE_GLOBAL)
+    let _ = Ca.set(SYSTEM, mut a, 0, 0, 8, at + BOX_DATA)
+    Heap.free(at)
+}
+
+pub layer Audio.CoreAudio: Audio needs { std.Unsafe, Libc, Heap, Ca, Procs } {
+    fn watch(changed: u64) {
+        for selector in [P_DEVICES, P_DEFAULT_INPUT] {
+            let a = address(selector, SCOPE_GLOBAL)
+            let _ = Ca.add_listener(SYSTEM, mut a, Procs.changed().raw(), changed)
+        }
+    }
+
+    fn watch_mic(device: u32, changed: u64) {
+        for selector in [P_RATE, P_ALIVE] {
+            let a = address(selector, SCOPE_GLOBAL)
+            let _ = Ca.add_listener(device, mut a, Procs.changed().raw(), changed)
+        }
+    }
+
+    fn unwatch_mic(device: u32, changed: u64) {
+        for selector in [P_RATE, P_ALIVE] {
+            let a = address(selector, SCOPE_GLOBAL)
+            let _ = Ca.remove_listener(device, mut a, Procs.changed().raw(), changed)
+        }
+    }
+
+    fn devices() -> Vec<Device> {
+        let at = Libc.calloc(1, BOX_BYTES)
+        let out: Vec<Device> = []
+        let bytes = read(at, SYSTEM, P_DEVICES, SCOPE_GLOBAL)
+        // 名前の読み出しが同じ場所を使うので、番号を先に写す。
+        let ids: Vec<u32> = []
+        for i in 0..bytes / 4 {
+            ids.push(rd32(at + BOX_DATA + i.to_u64() * 4))
+        }
+        for id in ids {
+            out.push(transport_and_name(at, id))
+        }
+        Heap.free(at)
+        out
+    }
+
+    fn default_input() -> u32 {
+        let at = Libc.calloc(1, BOX_BYTES)
+        let id = read_u32(at, SYSTEM, P_DEFAULT_INPUT, SCOPE_GLOBAL)
+        Heap.free(at)
+        id
+    }
+
+    fn sample_rate(device: u32) -> f64 {
+        let at = Libc.calloc(1, BOX_BYTES)
+        let rate = if read(at, device, P_RATE, SCOPE_GLOBAL) == 8 { rdf64(at + BOX_DATA) } else { 0.0 }
+        Heap.free(at)
+        rate
+    }
+
+    fn buffer_range(device: u32) -> (u32, u32) {
+        let at = Libc.calloc(1, BOX_BYTES)
+        let range = if read(at, device, P_BUFFER_RANGE, SCOPE_GLOBAL) == 16 {
+            (rdf64(at + BOX_DATA).to_u32(), rdf64(at + BOX_DATA + 8).to_u32())
+        } else {
+            (0, 0)
+        }
+        Heap.free(at)
+        range
+    }
+
+    fn buffer_frames(device: u32) -> u32 {
+        let at = Libc.calloc(1, BOX_BYTES)
+        let frames = read_u32(at, device, P_BUFFER, SCOPE_GLOBAL)
+        Heap.free(at)
+        frames
+    }
+
+    fn set_buffer_frames(device: u32, frames: u32) {
+        let at = Libc.calloc(1, BOX_BYTES)
+        wr32(at, frames)
+        let a = address(P_BUFFER, SCOPE_GLOBAL)
+        let _ = Ca.set(device, mut a, 0, 0, 4, at)
+        Heap.free(at)
+    }
+
+    fn start(mic: u32, out: u32, link: u64, engine: u64) -> Option<Running> {
+        let at = Libc.calloc(1, BOX_BYTES)
+        let made_mic = Ca.create_proc(mic, Procs.mic().raw(), link, at) == 0
+        let made_out = Ca.create_proc(out, Procs.out().raw(), engine, at + 8) == 0
+        let run = Running { mic, out, mic_proc: rd64(at), out_proc: rd64(at + 8), link }
+        Heap.free(at)
+        let a = address(P_OVERLOAD, SCOPE_GLOBAL)
+        let _ = Ca.add_listener(mic, mut a, Procs.overload().raw(), link)
+        let _ = Ca.add_listener(out, mut a, Procs.overload().raw(), link)
+        if made_mic && made_out && Ca.device_start(mic, run.mic_proc) == 0 && Ca.device_start(out, run.out_proc) == 0 {
+            return .Some(run)
+        }
+        let _ = Ca.remove_listener(mic, mut a, Procs.overload().raw(), link)
+        let _ = Ca.remove_listener(out, mut a, Procs.overload().raw(), link)
+        if made_mic {
+            let _ = Ca.device_stop(mic, run.mic_proc)
+            let _ = Ca.destroy_proc(mic, run.mic_proc)
+        }
+        if made_out {
+            let _ = Ca.destroy_proc(out, run.out_proc)
+        }
+        .None
+    }
+
+    fn stop(running: Running) {
+        let _ = Ca.device_stop(running.out, running.out_proc)
+        let _ = Ca.device_stop(running.mic, running.mic_proc)
+        let _ = Ca.destroy_proc(running.out, running.out_proc)
+        let _ = Ca.destroy_proc(running.mic, running.mic_proc)
+        // 通知の clientData(link)は解放しない領域なので、装置が消えて外せなくても害はない。
+        let a = address(P_OVERLOAD, SCOPE_GLOBAL)
+        let _ = Ca.remove_listener(running.mic, mut a, Procs.overload().raw(), running.link)
+        let _ = Ca.remove_listener(running.out, mut a, Procs.overload().raw(), running.link)
+    }
+
+    fn alive(device: u32) -> bool {
+        let at = Libc.calloc(1, BOX_BYTES)
+        let alive = read_u32(at, device, P_ALIVE, SCOPE_GLOBAL) != 0
+        Heap.free(at)
+        alive
+    }
+
+    fn reported(device: u32, input: bool) -> Reported {
+        let scope = if input { SCOPE_INPUT } else { SCOPE_OUTPUT }
+        let at = Libc.calloc(1, BOX_BYTES)
+        let latency = read_u32(at, device, P_LATENCY, scope)
+        let safety = read_u32(at, device, P_SAFETY, scope)
+        let stream: u32 = 0
+        if read(at, device, P_STREAMS, scope) >= 4 {
+            stream = read_u32(at, rd32(at + BOX_DATA), P_LATENCY, SCOPE_GLOBAL)
+        }
+        Heap.free(at)
+        Reported { latency, safety, stream }
+    }
+}
