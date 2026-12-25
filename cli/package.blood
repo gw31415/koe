@@ -19,6 +19,8 @@ Package {
             "flock",
             "free",
             "ftruncate",
+            "rmdir",
+            "unlink",
             "mach_absolute_time",
             "mach_timebase_info",
             "memset",

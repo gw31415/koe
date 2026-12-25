@@ -32,7 +32,21 @@ test "値の表示" {
     assert signed(-11.25) == "-11.25"
 }
 
-priv fn double_start() needs { Libc, Heap, Atom, std.Unsafe } fails { ControlFailed } {
+extern service Cleanup {
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink";
+    fn rmdir(path: std.ffi.CStr) -> i32 = "rmdir";
+}
+
+priv fn remove_state(dir: str) needs { Cleanup } {
+    provide { std.mem.Arena } {
+        for name in ["$dir/setup", "$dir/state"] {
+            let _ = Cleanup.unlink(std.ffi.CStr.from_str(name) ?? c"")
+        }
+        let _ = Cleanup.rmdir(std.ffi.CStr.from_str(dir) ?? c"")
+    }
+}
+
+priv fn double_start() needs { Libc, Heap, Atom, Cleanup, std.Unsafe } fails { ControlFailed } {
     // 本物の koe と混ざらないよう、試験ごとの場所を使う。
     let dir = "${state_dir()}-test-${Libc.now()}"
     let first = attach(dir, Args { pitch: .Some(4.0), formant: .Some(2.0) })?
@@ -56,8 +70,9 @@ priv fn double_start() needs { Libc, Heap, Atom, std.Unsafe } fails { ControlFai
     assert again.runner
     assert values_line(again.control) == "ピッチ +1.5 / フォルマント 0(半音)"
     let _ = Libc.close(again.fd)
+    remove_state(dir)
 }
 
 test "二重起動は値だけを渡す" {
-    provide { std.Unsafe } { provide { Libc, Heap, Atom } { double_start()? } }
+    provide { std.Unsafe } { provide { Libc, Heap, Atom, Cleanup } { double_start()? } }
 }
