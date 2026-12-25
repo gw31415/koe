@@ -305,3 +305,26 @@ test "値を 10ms ごとに乱暴に変えても飛ばず、NaN からは戻る"
         }
     }
 }
+
+test "48kHz でない入力でも落ちず、有限の値を出す" {
+    for rate in [8000u32, 16000, 24000, 44100, 96000] {
+        let c = Changer.new(rate)
+        let x = mixed(170.0)
+        let out: Vec<f32> = Vec.filled(32, 0.0)
+        let step = rate.to_f64() / 48000.0
+        let at: u64 = 0
+        let end = 0.0
+        let k: u64 = 0
+        while at + 96 <= x.len() {
+            c.set((k % 25).to_f32() - 12.0, ((k / 25) % 25).to_f32() - 12.0)
+            end += 32.0 * step
+            let n = end.to_u64() - at
+            c.push(x[at..at + n])
+            at += n
+            c.pull(mut out, end)
+            for i in 0..out.len() { assert out[i].is_finite() && out[i].abs() <= 1.0 }
+            k += 1
+        }
+        assert k > 100
+    }
+}

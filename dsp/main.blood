@@ -1,5 +1,6 @@
 namespace dsp
 
+@derive(Copy)
 pub struct Usage {}
 
 /// 実時間と同じ順序(1 ブロック push してから同じ長さを pull)で全体を変換する。
