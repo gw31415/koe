@@ -1,0 +1,34 @@
+namespace koe;
+
+@derive(Copy, std.Show)
+pub struct Latency {
+    pub count: u64
+    pub median_ms: f64
+    pub p95_ms: f64
+    pub max_ms: f64
+}
+
+/// 直近 `last` ブロックぶんの内部の遅れ。
+pub fn latency(link: u64, last: u64) -> Latency needs { Atom } {
+    let total = Atom.load(link + L_STAT_COUNT)
+    let n = std.num.min(std.num.min(total, last), STATS)
+    if n == 0 { return Latency { count: 0, median_ms: 0.0, p95_ms: 0.0, max_ms: 0.0 } }
+    let us: Vec<u64> = Vec.with_capacity(n)
+    for i in total - n..total {
+        us.push(Atom.load(link + L_STATS + (i % STATS) * 8))
+    }
+    us.sort()
+    Latency {
+        count: n,
+        median_ms: us[n / 2].to_f64() / 1000.0,
+        p95_ms: us[(n * 95) / 100].to_f64() / 1000.0,
+        max_ms: us[n - 1].to_f64() / 1000.0,
+    }
+}
+
+/// 小数 2 桁。
+pub fn ms(v: f64) -> str {
+    let h = std.f64.round(v * 100.0).to_u64()
+    let part = h % 100
+    if part < 10 { "${h / 100}.0$part" } else { "${h / 100}.$part" }
+}

@@ -1,0 +1,48 @@
+namespace koe;
+
+/// 音声コールバックからも呼ぶので、どれも確保もロックもしない。
+pub extern service Atom {
+    fn load(at: u64) -> u64 = "koe_load";
+    fn store(at: u64, v: u64) = "koe_store";
+    fn add(at: u64, v: u64) = "koe_add";
+}
+
+@repr(C) @derive(Copy)
+pub struct Timebase {
+    numer: u32
+    denom: u32
+}
+
+pub extern service Libc {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn memset(dst: u64, byte: i32, n: u64) -> u64 = "memset";
+    fn now() -> u64 = "mach_absolute_time";
+    fn timebase(mut info: Timebase) -> i32 = "mach_timebase_info";
+    fn confstr(name: i32, buf: u64, len: u64) -> u64 = "confstr";
+    fn mkdir(path: std.ffi.CStr, mode: u16) -> i32 = "mkdir";
+    fn open(path: std.ffi.CStr) -> i32 = "koe_open";
+    fn close(fd: i32) -> i32 = "close";
+    fn flock(fd: i32, operation: i32) -> i32 = "flock";
+    fn ftruncate(fd: i32, length: i64) -> i32 = "ftruncate";
+    fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn usleep(us: u32) -> i32 = "usleep";
+}
+
+pub fn ticks_per_second() -> f64 needs { Libc } {
+    let info: Timebase = Timebase { numer: 1u32, denom: 1u32 }
+    let _ = Libc.timebase(mut info)
+    1000000000.0 * info.denom.to_f64() / info.numer.to_f64()
+}
+
+pub fn rd32(at: u64) -> u32 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).read() }
+pub fn rd64(at: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).read() }
+pub fn rdf32(at: u64) -> f32 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f32>(at).read() }
+pub fn rdf64(at: u64) -> f64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f64>(at).read() }
+pub fn wr8(at: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(at).write(v) }
+pub fn wr32(at: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).write(v) }
+pub fn wr64(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
+pub fn wrf32(at: u64, v: f32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f32>(at).write(v) }
+
+pub extern service Heap {
+    fn free(at: u64) = "free";
+}

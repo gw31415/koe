@@ -1,0 +1,31 @@
+/// 遅れの測定用。利用者には配らない。
+Package {
+    name: "koe_measure"
+    entry: "koe.measure.main"
+    deps: [
+        Dep { name: "koe", source: .Path { path: ".." }, allow_ffi: true, caps: [.Env, .Fs, .Stdio] }
+        Dep { name: "dsp", source: .Path { path: "../../dsp" }, caps: [.Env, .Fs, .Stdio] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "@indirect",
+            "koe_*",
+            "AudioDevice*",
+            "AudioObject*",
+            "CFStringGetCString",
+            "CFRelease",
+            "calloc",
+            "close",
+            "confstr",
+            "flock",
+            "free",
+            "ftruncate",
+            "mach_absolute_time",
+            "mach_timebase_info",
+            "memset",
+            "mkdir",
+            "mmap",
+            "usleep",
+        ]
+    }
+}

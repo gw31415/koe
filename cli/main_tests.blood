@@ -1,0 +1,41 @@
+namespace koe;
+
+/// 装置を見に来るたびに Ctrl-C を送る。受け口が開く前の合図は届かないので、最初の 1 回は起動を通る。
+layer Audio.Interrupted: Audio needs { Audio, std.sys.Signals.TestControl } {
+    fn devices() -> Vec<Device> {
+        std.sys.Signals.TestControl.inject(.Int)
+        Audio.devices()
+    }
+    ..
+}
+
+priv fn expect_start_and_stop(world: u64) needs { std.Unsafe, Libc, Atom, Boot, Audio, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Signals } {
+    let control = Libc.calloc(1, 16)
+    Atom.store(control, std.f32.to_bits(4.0).to_u64())
+    Atom.store(control + 8, std.f32.to_bits(2.0).to_u64())
+    assert serve(control) == 0
+    assert (std.sys.Stdio.CaptureControl.stdout_text() ?? "") == "入力: 内蔵マイク\n出力: Koe\nピッチ +4 / フォルマント +2(半音)\n"
+    // Ctrl-C で止めて、装置は元の値に戻る。
+    assert rd64(world + 16) == 1 && rd64(world + 24) == 1
+    assert Audio.buffer_frames(11) == 512 && Audio.buffer_frames(13) == 512
+}
+
+test "起動の文と Ctrl-C" {
+    provide { std.Unsafe } { provide { Libc, Atom, Boot } {
+        let world = new_world()
+        provide { Audio.Fake(world) } {
+            provide { std.sys.Signals.Test } {
+                provide { Audio.Interrupted, std.sys.Stdio.Capture } { expect_start_and_stop(world) }
+            }
+        }
+    } }
+}
+
+test "内部の遅れの行" {
+    let measured = Latency { count: 94, median_ms: 6.662, p95_ms: 7.0, max_ms: 7.0 }
+    let silent = Latency { count: 0, median_ms: 0.0, p95_ms: 0.0, max_ms: 0.0 }
+    assert report_line(14, measured) is .None
+    assert (report_line(15, measured) ?? "") == "内部の遅れ: 6.66ms(起動直後の実測の中央値)"
+    assert report_line(15, silent) is .None
+    assert (report_line(40, silent) ?? "") == "内部の遅れ: 未測定(マイクの音が届いていません)"
+}

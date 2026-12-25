@@ -1,0 +1,268 @@
+/// 偽の時計と偽の装置。CoreAudio が渡すのと同じ形の領域を作って、IOProc そのものを呼ぶ。
+namespace koe;
+
+const TPS: f64 = 24000000.0
+/// host 時刻の起点。0 は「時刻なし」と紛らわしい。
+const EPOCH: f64 = 100.0
+const AMP: f64 = 0.5
+const TONE: f64 = 110.0
+
+/// CoreAudio と同じように、番地から呼ぶ。
+extern service Hal {
+    @indirect fn mic_proc(fp: u64, device: u32, now: u64, input: u64, input_time: u64, output: u64, output_time: u64, link: u64) -> i32;
+    @indirect fn out_proc(fp: u64, device: u32, now: u64, input: u64, input_time: u64, output: u64, output_time: u64, mut e: Engine) -> i32;
+}
+
+struct Plan {
+    seconds: f64
+    rate: u32 = 48000
+    ppm: f64 = 0.0
+    mic_frames: u64 = 32
+    out_frames: u64 = 32
+    /// コールバックが遅れる最大(ブロック数)。
+    jitter: f64 = 0.0
+    /// この間はマイクが何も届けない(秒)。
+    pause_from: f64 = 0.0
+    pause_to: f64 = 0.0
+    warmup: f64 = 0.5
+}
+
+@derive(std.Show)
+struct Result {
+    /// 隣どうしの差の最大(全区間)。
+    jump: f64
+    /// warmup より後で、10ms の窓の RMS の最小。
+    quietest: f64
+    underruns: u64
+    mutes: u64
+    overloads: u64
+    heap: u64
+    /// 上向きのゼロ交差から測った遅れ(ms)。周期 1/110 秒で折り返すので、最初の値からの差で持つ。
+    seen: f64
+    spread_low: f64
+    spread_high: f64
+    stat: Latency
+    crossings: u64
+    crossing_seconds: f64
+    paused_peak: f64
+}
+
+@overflow(wrap)
+priv fn random(mut state: u64) -> f64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    (state >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn ticks(seconds: f64) -> u64 {
+    ((seconds + EPOCH) * TPS).to_u64()
+}
+
+/// 差を ±半周期(ms)に折り返す。
+priv fn wrapped(d: f64) -> f64 {
+    let period = 1000.0 / TONE
+    d - std.f64.floor(d / period + 0.5) * period
+}
+
+priv fn wrf64(at: u64, v: f64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f64>(at).write(v) }
+
+priv fn stamp(at: u64, sample: f64, host: u64) needs { std.Unsafe } {
+    wrf64(at, sample)
+    wr64(at + 8, host)
+    wr32(at + 56, 3)
+}
+
+priv fn buffer_list(at: u64, data: u64, frames: u64) needs { std.Unsafe } {
+    wr32(at, 1)
+    wr32(at + 8, 1)
+    wr32(at + 12, (frames * 4).to_u32())
+    wr64(at + 16, data)
+}
+
+priv fn drive(plan: Plan) -> Result needs { std.Unsafe, Libc, Atom, Hal, Procs } {
+    let link = Libc.calloc(1, LINK_BYTES)
+    let control = Libc.calloc(1, 16)
+    let mem = Libc.calloc(1, 65536)
+    let now_at = mem
+    let time_at = mem + 64
+    let list_at = mem + 128
+    let data_at = mem + 1024
+    let e = Engine.new(link, control, TPS, plan.rate)
+
+    let capture_rate = plan.rate.to_f64() * (1.0 + plan.ppm * 1.0e-6)
+    let mic_block_s = plan.mic_frames.to_f64() / capture_rate
+    let out_block_s = plan.out_frames.to_f64() / OUT_RATE
+    let seed: u64 = 1234567
+    let out = Result { jump: 0.0, quietest: 10.0, underruns: 0, mutes: 0, overloads: 0, heap: 0, seen: -1.0, spread_low: 0.0, spread_high: 0.0, stat: Latency { count: 0, median_ms: 0.0, p95_ms: 0.0, max_ms: 0.0 }, crossings: 0, crossing_seconds: 0.0, paused_peak: 0.0 }
+
+    let mic_k: u64 = 0
+    let out_j: u64 = 0
+    let captured: u64 = 0
+    let mic_due: f64 = mic_block_s + 0.0001
+    let out_due: f64 = 0.0
+    let previous: f64 = 0.0
+    let square: f64 = 0.0
+    let in_window: u64 = 0
+    let first_crossing: f64 = -1.0
+
+    while out_due < plan.seconds {
+        if mic_due <= out_due {
+            // ブロックの取り込み時刻は装置の時計で進む。止まっている間のぶんは届かない。
+            let start = mic_k.to_f64() * mic_block_s
+            mic_k += 1
+            if !(start >= plan.pause_from && start < plan.pause_to) {
+                for i in 0..plan.mic_frames {
+                    let t = start + i.to_f64() / capture_rate
+                    wrf32(data_at + i * 4, (AMP * std.f64.sin(2.0 * std.f64.PI * TONE * t)).to_f32())
+                }
+                stamp(now_at, 0.0, ticks(mic_due))
+                stamp(time_at, captured.to_f64(), ticks(start))
+                buffer_list(list_at, data_at, plan.mic_frames)
+                captured += plan.mic_frames
+                let before = std.perf.heap_allocs()
+                let _ = Hal.mic_proc(Procs.mic().raw(), 0, now_at, list_at, time_at, 0, 0, link)
+                out.heap += std.perf.heap_allocs() - before
+            }
+            let next = (mic_k + 1).to_f64() * mic_block_s + 0.0001 + plan.jitter * mic_block_s * random(mut seed)
+            mic_due = std.f64.max(next, mic_due)
+        } else {
+            let first = out_j.to_f64() * out_block_s + 3.0 * out_block_s
+            stamp(now_at, 0.0, ticks(out_due))
+            stamp(time_at, (out_j * plan.out_frames).to_f64(), ticks(first))
+            buffer_list(list_at, data_at + 16384, plan.out_frames)
+            let before = std.perf.heap_allocs()
+            let _ = Hal.out_proc(Procs.out().raw(), 0, now_at, 0, 0, list_at, time_at, mut e)
+            out.heap += std.perf.heap_allocs() - before
+            for i in 0..plan.out_frames {
+                let v = rdf32(data_at + 16384 + i * 4).to_f64()
+                let h = first + i.to_f64() / OUT_RATE
+                out.jump = std.f64.max(out.jump, (v - previous).abs())
+                if plan.pause_to > 0.0 && h > plan.pause_from + 0.03 && h < plan.pause_to {
+                    out.paused_peak = std.f64.max(out.paused_peak, v.abs())
+                }
+                if h > plan.warmup {
+                    square += v * v
+                    in_window += 1
+                    if in_window == 480 {
+                        out.quietest = std.f64.min(out.quietest, std.f64.sqrt(square / 480.0))
+                        square = 0.0
+                        in_window = 0
+                    }
+                    if previous < 0.0 && v >= 0.0 {
+                        let at = h - (v / (v - previous)) / OUT_RATE
+                        if first_crossing < 0.0 { first_crossing = at } else { out.crossings += 1 }
+                        out.crossing_seconds = at - first_crossing
+                        let period = 1.0 / TONE
+                        let phase = at / period
+                        let lag = (phase - std.f64.floor(phase)) * period * 1000.0
+                        if out.seen < 0.0 { out.seen = lag }
+                        let off = wrapped(lag - out.seen)
+                        out.spread_low = std.f64.min(out.spread_low, off)
+                        out.spread_high = std.f64.max(out.spread_high, off)
+                    }
+                }
+                previous = v
+            }
+            out_j += 1
+            let next = out_j.to_f64() * out_block_s + plan.jitter * out_block_s * random(mut seed)
+            out_due = std.f64.max(next, out_due)
+        }
+    }
+    out.underruns = Atom.load(link + L_UNDERRUNS)
+    out.mutes = Atom.load(link + L_MUTES)
+    out.overloads = Atom.load(link + L_OVERLOADS)
+    out.stat = latency(link, 1500)
+    out
+}
+
+priv fn run(plan: Plan) -> Result needs { std.Unsafe, Libc, Atom, Hal, Procs } {
+    drive(plan)
+}
+
+/// 110Hz・振幅 0.5 の正弦の、隣どうしの差の最大。
+const SLOPE: f64 = 0.0072
+
+priv fn assert_clean(r: Result) {
+    assert r.heap == 0
+    assert r.underruns == 0
+    assert r.mutes == 0
+    assert r.overloads == 0
+    assert r.jump < 1.5 * SLOPE
+    assert r.quietest > 0.25
+}
+
+priv fn check_drift(ppm: f64) needs { std.Unsafe, Libc, Atom, Hal, Procs } {
+    let r = run(Plan { seconds: 60.0, ppm, warmup: 12.0 })
+    assert_clean(r)
+    // 位置が時計のずれに付いていくので、遅れは 60 秒たっても一定の幅に収まる。
+    assert r.spread_high - r.spread_low < 1.0
+    assert r.stat.max_ms < 8.0
+    // 時刻から出した遅れと、波形から測った遅れが合う。
+    let gap = wrapped(r.stat.median_ms - r.seen)
+    assert gap > r.spread_low - 0.1 && gap < r.spread_high + 0.1
+}
+
+test "マイクの時計が 200ppm 速くても 60 秒途切れない" { provide { std.Unsafe } { provide { Libc, Atom, Hal, Procs } { check_drift(200.0) } } }
+
+test "マイクの時計が 200ppm 遅くても 60 秒途切れない" { provide { std.Unsafe } { provide { Libc, Atom, Hal, Procs } { check_drift(-200.0) } } }
+
+test "コールバックが 1.5 ブロックまで遅れても途切れない" {
+    provide { std.Unsafe } { provide { Libc, Atom, Hal, Procs } {
+        for frames in [32u64, 128u64, 512u64] {
+            let r = run(Plan { seconds: 20.0, jitter: 1.5, mic_frames: frames, out_frames: frames })
+            assert_clean(r)
+        }
+    } }
+}
+
+test "マイクが止まると無音になり、戻ると遅れを引きずらずに続く" {
+    provide { std.Unsafe } { provide { Libc, Atom, Hal, Procs } {
+        let calm = run(Plan { seconds: 6.0 })
+        let r = run(Plan { seconds: 6.0, pause_from: 2.0, pause_to: 2.5, warmup: 2.6 })
+        assert r.heap == 0
+        assert r.mutes == 1
+        // 止まったと分かるまでの 2ms ぶんだけは足りなくなる。
+        assert r.underruns <= 4
+        assert r.paused_peak == 0.0
+        assert r.jump < 1.5 * SLOPE
+        assert r.quietest > 0.25
+        assert r.stat.median_ms < calm.stat.median_ms + 2.5
+    } }
+}
+
+test "8000〜96000Hz のマイクで音の高さが変わらない" {
+    provide { std.Unsafe } { provide { Libc, Atom, Hal, Procs } {
+        for rate in [8000u32, 16000u32, 24000u32, 44100u32, 48000u32, 96000u32] {
+            let r = run(Plan { seconds: 5.0, rate, warmup: 1.0 })
+            assert_clean(r)
+            let hz = r.crossings.to_f64() / r.crossing_seconds
+            assert hz > TONE * 0.998 && hz < TONE * 1.002
+            assert r.spread_high - r.spread_low < 1.0
+        }
+    } }
+}
+
+/// 共有した値を書き換え、次の出力ブロックの前後で dsp の比を見る。
+priv fn change_values() -> (f32, f32, f32) needs { std.Unsafe, Libc, Atom, Hal, Procs } {
+    let link = Libc.calloc(1, LINK_BYTES)
+    let control = Libc.calloc(1, 16)
+    let mem = Libc.calloc(1, 4096)
+    let e = Engine.new(link, control, TPS, 48000)
+    buffer_list(mem + 128, mem + 1024, 32)
+    stamp(mem, 0.0, ticks(1.0))
+    stamp(mem + 64, 0.0, ticks(1.001))
+    let _ = Hal.out_proc(Procs.out().raw(), 0, mem, 0, 0, mem + 128, mem + 64, mut e)
+    let before = e.changer.pitch
+    Atom.store(control, std.f32.to_bits(12.0).to_u64())
+    Atom.store(control + 8, std.f32.to_bits(-12.0).to_u64())
+    let _ = Hal.out_proc(Procs.out().raw(), 0, mem, 0, 0, mem + 128, mem + 64, mut e)
+    (before, e.changer.pitch, e.changer.formant)
+}
+
+test "値の変更は次の 1 ブロックから効く" {
+    provide { std.Unsafe } { provide { Libc, Atom, Hal, Procs } {
+        let (before, pitch, formant) = change_values()
+        assert before == 1.0
+        assert pitch == 2.0
+        assert formant == 0.5
+    } }
+}

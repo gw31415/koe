@@ -1,0 +1,135 @@
+namespace koe;
+
+const HELP: str = """
+    koe: マイクの声を変えて、仮想デバイス Koe へ流します。
+
+      koe [--pitch 半音] [--formant 半音]
+
+    値は -12 から +12(小数も可)。省いた方は 0 です。Ctrl-C で終わります。
+    動いている間に同じ形で打つと値だけが変わり、省いた方は今のままです。
+    """
+
+const NO_KOE: str = "仮想デバイス Koe が入っていません。入れ方は ~/ghq/local/koe/README.md の「入れ方」にあります。"
+
+const TICK_NS: u64 = 100000000
+/// 繋いでから遅れを出すまでの回数。
+const REPORT_TICKS: u64 = 15
+const REPORT_GIVE_UP: u64 = 40
+/// 1024 フレームで回していても 1.5 秒で届く数。
+const REPORT_BLOCKS: u64 = 50
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Signals } {
+    let args = try {
+        parse_args(std.os.args())?
+    } catch {
+        BadArgs { line } => {
+            std.sys.Stdio.eprintln("koe: $line")
+            return 2
+        }
+    }
+    if args.help {
+        say(HELP)
+        return 0
+    }
+    provide { std.Unsafe } {
+        provide { Libc, Heap, Atom } {
+            let attach = try {
+                attach(state_dir(), args)?
+            } catch {
+                ControlFailed { line } => {
+                    std.sys.Stdio.eprintln("koe: $line")
+                    return 1
+                }
+            }
+            if !attach.runner {
+                say("${values_line(attach.control)}")
+                return 0
+            }
+            provide { Ca, Procs, Boot } {
+                use_own_notification_thread()
+                provide { Audio.CoreAudio } {
+                    serve(attach.control)
+                }
+            }
+        }
+    }
+}
+
+/// 繋いでから `ticks` 回目に出す「内部の遅れ」の行。まだ待つなら `None`。
+priv fn report_line(ticks: u64, l: Latency) -> Option<str> {
+    if ticks >= REPORT_TICKS && l.count >= REPORT_BLOCKS {
+        .Some("内部の遅れ: ${ms(l.median_ms)}ms(起動直後の実測の中央値)")
+    } else if ticks >= REPORT_GIVE_UP {
+        .Some("内部の遅れ: 未測定(マイクの音が届いていません)")
+    } else {
+        .None
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$line\n")?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+pub fn serve(control: u64) -> u8 needs { std.Unsafe, Libc, Atom, Boot, Audio, std.sys.Stdio, std.sys.Signals } {
+    // どちらもプロセスの終わりまで持つ。遅れて走るコールバックが触っても壊れないように。
+    let link = Libc.calloc(1, LINK_BYTES)
+    let engine = Libc.calloc(1, std.mem.size_of<Engine>())
+    let sup = Supervisor.new(link, engine, control, ticks_per_second())
+    let state = sup.tick()
+    if state == .NoKoe {
+        std.sys.Stdio.eprintln(NO_KOE)
+        return 1
+    }
+    let watcher = try {
+        std.sys.Signals.open([.Int, .Term, .Hup])?
+    } catch {
+        std.sys.IoError { .. } => {
+            sup.stop()
+            std.sys.Stdio.eprintln("koe: 終了の合図を受け取る準備ができません")
+            return 1
+        }
+    }
+    let since: u64 = 0
+    let reported = false
+    let shown: State = .Running
+    loop (first: bool = true) {
+        if !first {
+            let got = try {
+                std.sys.Signals.wait(watcher, .Some(TICK_NS))?
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if got is .Some(_) { break }
+            state = sup.tick()
+        }
+        if state == .Started {
+            say("入力: ${sup.name}")
+            say("出力: Koe")
+            say("${values_line(control)}")
+            since = 0
+            reported = false
+        } else if state != .Running && state != shown {
+            say(if state == .NoKoe { "Koe が見えなくなりました。戻るのを待っています。" } else { "使えるマイクを待っています。" })
+        }
+        shown = state
+        if sup.running && !reported {
+            since += 1
+            if report_line(since, latency(link, 1500)) is .Some(line) {
+                say(line)
+                reported = true
+            }
+        }
+        continue(false)
+    }
+    sup.stop()
+    try {
+        watcher.close()?
+    } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    0
+}

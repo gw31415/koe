@@ -1,0 +1,44 @@
+/// 2 つの IOProc と主スレッドが共有する生の領域の配置。
+/// どちらかの `mut` 参照の中に置かないのは、別スレッドが書くものを参照の中身として扱わせないため。
+namespace koe;
+
+/// 公開したマイクのブロック数。これを release で書くまで、枠とリングの中身は読ませない。
+pub const L_BLOCKS: u64 = 0
+pub const L_OVERLOADS: u64 = 8
+/// マイク側だけが読み書きする、書いた標本の総数。
+pub const L_MIC_COUNT: u64 = 16
+pub const L_UNDERRUNS: u64 = 24
+pub const L_MUTES: u64 = 32
+pub const L_LEAD_NS: u64 = 40
+pub const L_MIC_FRAMES: u64 = 48
+pub const L_OUT_FRAMES: u64 = 56
+pub const L_STAT_COUNT: u64 = 64
+/// 64 個の枠。1 つは (書き終えた総数, 先頭の host 時刻, フレーム数, 届いた host 時刻)。
+pub const L_SLOTS: u64 = 128
+pub const SLOTS: u64 = 64
+pub const SLOT_BYTES: u64 = 32
+pub const L_RING: u64 = 4096
+pub const RING_FRAMES: u64 = 16384
+/// 出力ブロックごとの内部の遅れ(µs)。10 秒ぶんが入る長さ。
+pub const L_STATS: u64 = 69632
+pub const STATS: u64 = 16384
+pub const LINK_BYTES: u64 = 200704
+
+/// マイクの 1 ブロックをリングへ写して公開する。`data` は Float32 の並びで、先頭のチャンネルを取る。
+pub fn mic_block(link: u64, data: u64, channels: u64, frames: u64, host_first: u64, arrive: u64) needs { std.Unsafe, Atom } {
+    if frames == 0 || frames > RING_FRAMES || channels == 0 { return }
+    let count: u64 = rd64(link + L_MIC_COUNT)
+    for i in 0..frames {
+        let at = link + L_RING + ((count + i) & (RING_FRAMES - 1)) * 4
+        wr32(at, rd32(data + i * channels * 4))
+    }
+    let after = count + frames
+    wr64(link + L_MIC_COUNT, after)
+    let k: u64 = rd64(link + L_BLOCKS)
+    let slot = link + L_SLOTS + (k % SLOTS) * SLOT_BYTES
+    wr64(slot, after)
+    wr64(slot + 8, host_first)
+    wr64(slot + 16, frames)
+    wr64(slot + 24, arrive)
+    Atom.store(link + L_BLOCKS, k + 1)
+}

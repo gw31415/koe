@@ -1,0 +1,200 @@
+/// 出力の IOProc が持つ状態。時計の対応、余裕の寄せ、dsp をここにまとめる。
+namespace koe;
+
+pub const OUT_RATE: f64 = 48000.0
+pub const MAX_OUT: u64 = 4096
+const FEED: u64 = 256
+/// 届くかどうかのぎりぎりに足す余り。
+const GUARD: f64 = 0.00025
+/// 繋いだ直後だけ多めに取る。揺れの大きさを知る前に途切れないように(10 秒で縮みきる)。
+const HEADROOM: f64 = 0.001
+/// 余っているときに 1 秒で縮める長さ。
+const SHRINK: f64 = 0.0001
+const MAX_LEAD: f64 = 0.2
+/// 1 ブロックで読み位置をずらす上限。dsp が滑らかに追える範囲に収める。
+const SLEW: f64 = 32.0
+
+/// C の clientData としてそのまま `mut` で受け取るので、平らな型だけで作る。
+@repr(C)
+pub struct Engine {
+    pub link: u64
+    /// 共有ファイルの mmap。先頭 2 語がピッチとフォルマント(f32 のビット)。
+    pub control: u64
+    pub ticks_per_second: f64
+    pub mic_rate: f64
+    pub pitch_bits: u64
+    pub formant_bits: u64
+    /// マイクの総数と changer に入れた総数の差。
+    pub base: u64
+    pub seen: u64
+    pub locked: bool
+    /// 出力の host 時刻から、読む入力の host 時刻を引いた秒数(dsp の遅れは含まない)。
+    pub lead: f64
+    pub end: f64
+    pub bucket_start: u64
+    pub lead_out: f64
+    pub lead_out_prev: f64
+    pub late_in: f64
+    pub late_in_prev: f64
+    pub gain: f32
+    pub changer: dsp.Changer
+    pub scratch: [f32; 4096]
+    pub feed: [f32; 256]
+}
+
+pub fn Engine.new(link: u64, control: u64, ticks_per_second: f64, mic_rate: u32) -> Engine {
+    Engine {
+        link,
+        control,
+        ticks_per_second,
+        mic_rate: mic_rate.to_f64(),
+        pitch_bits: 0,
+        formant_bits: 0,
+        base: 0,
+        seen: 0,
+        locked: false,
+        lead: 0.0,
+        end: 0.0,
+        bucket_start: 0,
+        lead_out: 0.0,
+        lead_out_prev: 0.0,
+        late_in: 0.0,
+        late_in_prev: 0.0,
+        gain: 0.0,
+        changer: dsp.Changer.new(mic_rate),
+        scratch: [0.0; 4096],
+        feed: [0.0; 256],
+    }
+}
+
+priv fn seconds(e: Engine, later: u64, earlier: u64) -> f64 {
+    (later.to_f64() - earlier.to_f64()) / e.ticks_per_second
+}
+
+priv fn apply_values(mut e: Engine) needs { Atom } {
+    let p = Atom.load(e.control)
+    let f = Atom.load(e.control + 8)
+    if p != e.pitch_bits || f != e.formant_bits {
+        e.pitch_bits = p
+        e.formant_bits = f
+        e.changer.set(std.f32.from_bits(p.to_u32()), std.f32.from_bits(f.to_u32()))
+    }
+}
+
+priv fn feed_input(mut e: Engine, count: u64) needs { std.Unsafe } {
+    // 出力が長く止まっていた後は、古いぶんを捨てる。
+    if count > e.base + e.changer.pushed + RING_FRAMES / 2 {
+        let skip = count - e.base - e.changer.pushed - RING_FRAMES / 4
+        e.base += skip
+        e.locked = false
+    }
+    let want = if count > e.base { count - e.base } else { 0 }
+    while e.changer.pushed < want {
+        let n = std.num.min(want - e.changer.pushed, FEED)
+        let from = e.base + e.changer.pushed
+        for i in 0..n {
+            e.feed[i & 255] = rdf32(e.link + L_RING + ((from + i) & (RING_FRAMES - 1)) * 4)
+        }
+        e.changer.push(e.feed[0..n])
+    }
+}
+
+priv fn silence(mut e: Engine, n: u64) {
+    for i in 0..n {
+        e.scratch[i & 4095] = 0.0
+    }
+}
+
+/// 出力の 1 ブロックを `scratch` に作る。`host_first` は先頭の標本が出る host 時刻、`now` は今。
+pub fn out_block(mut e: Engine, n: u64, host_first: u64, now: u64) needs { std.Unsafe, Atom } {
+    if n == 0 || n > MAX_OUT { return }
+    if now > host_first { Atom.add(e.link + L_OVERLOADS, 1) }
+    Atom.store(e.link + L_OUT_FRAMES, n)
+    apply_values(mut e)
+    let k = Atom.load(e.link + L_BLOCKS)
+    if k < 2 {
+        silence(mut e, n)
+        return
+    }
+    // 前の回からあとに届いたブロックのうち、いちばん遅く届いたもの。
+    let from = if k > e.seen + 32 { k - 32 } else { e.seen }
+    let late: f64 = 0.0
+    for j in from..k {
+        let slot = e.link + L_SLOTS + (j % SLOTS) * SLOT_BYTES
+        late = std.f64.max(late, seconds(e, rd64(slot + 24), rd64(slot + 8)))
+    }
+    e.seen = k
+    let slot = e.link + L_SLOTS + ((k - 1) % SLOTS) * SLOT_BYTES
+    let count = rd64(slot)
+    let host_in = rd64(slot + 8)
+    let frames = rd64(slot + 16)
+    let arrive = rd64(slot + 24)
+    Atom.store(e.link + L_MIC_FRAMES, frames)
+    feed_input(mut e, count)
+
+    let h_last = host_first.to_f64() + (n - 1).to_f64() * e.ticks_per_second / OUT_RATE
+    let ahead = std.f64.clamp((h_last - now.to_f64()) / e.ticks_per_second, 0.0, MAX_LEAD)
+    if seconds(e, now, e.bucket_start) > 1.0 {
+        e.bucket_start = now
+        e.lead_out_prev = e.lead_out
+        e.late_in_prev = e.late_in
+        e.lead_out = 0.0
+        e.late_in = 0.0
+    }
+    e.lead_out = std.f64.max(e.lead_out, ahead)
+    e.late_in = std.f64.max(e.late_in, std.f64.clamp(late, 0.0, 0.05))
+    let worst_late = std.f64.max(e.late_in, e.late_in_prev)
+    let need = std.f64.max(e.lead_out, e.lead_out_prev) + worst_late + GUARD
+    if !e.locked {
+        e.lead = need + HEADROOM
+    } else if need > e.lead {
+        e.lead = need
+    } else {
+        e.lead = std.f64.max(need, e.lead - SHRINK * n.to_f64() / OUT_RATE)
+    }
+    e.lead = std.f64.min(e.lead, MAX_LEAD)
+
+    let ticks_in = e.ticks_per_second / e.mic_rate
+    let first = count.to_f64() - frames.to_f64()
+    let available = count.to_f64() - e.base.to_f64()
+    let target = first + (h_last - e.lead * e.ticks_per_second - host_in.to_f64()) / ticks_in + 1.0 - e.base.to_f64()
+    let age = seconds(e, now, arrive)
+    // 足りないのを見つけても、ここでは余裕を広げない。遅れて届いたブロックなら次に `late` として
+    // 広がる。マイクが止まっただけなら、広げると戻ったあとも遅いままになる。
+    let stalled = age > 0.1 || (target > available && age > worst_late + 0.002)
+    if stalled && e.gain <= 0.0 {
+        e.locked = false
+        silence(mut e, n)
+        return
+    }
+
+    let ratio = e.mic_rate / OUT_RATE
+    if !stalled {
+        let expected = e.end + n.to_f64() * ratio
+        let limit = std.f64.min(SLEW, 0.5 * n.to_f64() * ratio)
+        if !e.locked || (target - expected).abs() > 0.05 * e.mic_rate {
+            e.end = target
+        } else {
+            e.end = std.f64.clamp(target, expected - limit, expected + limit)
+        }
+        e.locked = true
+        if e.end > available { Atom.add(e.link + L_UNDERRUNS, 1) }
+    }
+    e.changer.pull(mut e.scratch[0..n], e.end)
+
+    let was = e.gain
+    for i in 0..n {
+        e.gain = if stalled { std.f32.max(e.gain - 1.0 / 96.0, 0.0) } else { std.f32.min(e.gain + 1.0 / 240.0, 1.0) }
+        e.scratch[i & 4095] = e.scratch[i & 4095] * e.gain
+    }
+    if was >= 1.0 && e.gain < 1.0 { Atom.add(e.link + L_MUTES, 1) }
+    if e.gain >= 1.0 {
+        let source = e.end - 1.0 - e.changer.delay.to_f64() + e.base.to_f64()
+        let taken = host_in.to_f64() + (source - first) * ticks_in
+        let us = std.f64.max((h_last - taken) / e.ticks_per_second * 1000000.0, 0.0).to_u64()
+        let c = Atom.load(e.link + L_STAT_COUNT)
+        Atom.store(e.link + L_STATS + (c % STATS) * 8, us)
+        Atom.store(e.link + L_STAT_COUNT, c + 1)
+        Atom.store(e.link + L_LEAD_NS, (e.lead * 1.0e9).to_u64())
+    }
+}
