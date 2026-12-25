@@ -70,6 +70,8 @@ pub enum Text {
 pub struct Reply {
     code: i32
     size: u32
+    /// 配列の 1 要素のバイト数。0 は値が 1 つの属性。
+    element: u32
     text: Text
     words: [u64; 7]
 }
@@ -85,19 +87,25 @@ pub struct Live {
 
 fn pair(lo: u32, hi: u32) -> u64 { lo.to_u64() | (hi.to_u64() << 32) }
 
-fn fail_with(code: i32) -> Reply { Reply { code: code, size: 0u32, text: .None, words: [0u64; 7] } }
+fn fail_with(code: i32) -> Reply { Reply { code: code, size: 0u32, element: 0u32, text: .None, words: [0u64; 7] } }
 
-fn words(size: u32, w: [u64; 7]) -> Reply { Reply { code: OK, size: size, text: .None, words: w } }
+fn words(size: u32, w: [u64; 7]) -> Reply { Reply { code: OK, size: size, element: 0u32, text: .None, words: w } }
 
 fn value(v: u32) -> Reply { words(4u32, [v.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]) }
 
 fn real(v: f64) -> Reply { words(8u32, [v.to_bits(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]) }
 
-fn text(t: Text) -> Reply { Reply { code: OK, size: 8u32, text: t, words: [0u64; 7] } }
+fn text(t: Text) -> Reply { Reply { code: OK, size: 8u32, element: 0u32, text: t, words: [0u64; 7] } }
 
-fn empty() -> Reply { words(0u32, [0u64; 7]) }
+fn array(element: u32, size: u32, w: [u64; 7]) -> Reply {
+    Reply { code: OK, size: size, element: element, text: .None, words: w }
+}
 
-fn one(a: u32) -> Reply { value(a) }
+fn ids(size: u32, a: u32, b: u32) -> Reply { array(4u32, size, [pair(a, b), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]) }
+
+fn no_ids() -> Reply { ids(0u32, 0u32, 0u32) }
+
+fn one_id(a: u32) -> Reply { ids(4u32, a, 0u32) }
 
 fn two(a: u32, b: u32) -> Reply { words(8u32, [pair(a, b), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]) }
 
@@ -120,14 +128,14 @@ fn ranged_format() -> Reply {
     let w: [u64; 7] = format_words()
     w[5] = SAMPLE_RATE.to_bits()
     w[6] = SAMPLE_RATE.to_bits()
-    words(56u32, w)
+    array(56u32, 56u32, w)
 }
 
 fn scoped_streams(scope: u32) -> Reply {
-    if scope == SCOPE_GLOBAL { return two(OBJ_STREAM_IN, OBJ_STREAM_OUT) }
-    if scope == SCOPE_INPUT { return one(OBJ_STREAM_IN) }
-    if scope == SCOPE_OUTPUT { return one(OBJ_STREAM_OUT) }
-    empty()
+    if scope == SCOPE_GLOBAL { return ids(8u32, OBJ_STREAM_IN, OBJ_STREAM_OUT) }
+    if scope == SCOPE_INPUT { return one_id(OBJ_STREAM_IN) }
+    if scope == SCOPE_OUTPUT { return one_id(OBJ_STREAM_OUT) }
+    no_ids()
 }
 
 fn plugin_property(sel: u32, live: Live) -> Reply {
@@ -135,8 +143,8 @@ fn plugin_property(sel: u32, live: Live) -> Reply {
     if sel == SEL_CLASS { return value(CLASS_PLUGIN) }
     if sel == SEL_OWNER { return value(0u32) }
     if sel == SEL_MANUFACTURER { return text(.Manufacturer) }
-    if sel == SEL_OWNED || sel == SEL_DEVICE_LIST { return one(OBJ_DEVICE) }
-    if sel == SEL_BOX_LIST { return empty() }
+    if sel == SEL_OWNED || sel == SEL_DEVICE_LIST { return one_id(OBJ_DEVICE) }
+    if sel == SEL_BOX_LIST { return no_ids() }
     if sel == SEL_UID_TO_BOX { return value(0u32) }
     if sel == SEL_UID_TO_DEVICE { return value(if live.uid_matches { OBJ_DEVICE } else { 0u32 }) }
     if sel == SEL_RESOURCE_BUNDLE { return text(.Empty) }
@@ -153,17 +161,17 @@ fn device_property(sel: u32, scope: u32, live: Live) -> Reply {
     if sel == SEL_MODEL_UID { return text(.ModelUid) }
     if sel == SEL_OWNED || sel == SEL_STREAMS { return scoped_streams(scope) }
     if sel == SEL_TRANSPORT { return value(TRANSPORT_VIRTUAL) }
-    if sel == SEL_RELATED { return one(OBJ_DEVICE) }
+    if sel == SEL_RELATED { return one_id(OBJ_DEVICE) }
     if sel == SEL_CLOCK_DOMAIN { return value(0u32) }
     if sel == SEL_ALIVE { return value(1u32) }
     if sel == SEL_RUNNING { return value(if live.running > 0u32 { 1u32 } else { 0u32 }) }
     if sel == SEL_CAN_DEFAULT { return value(if scope == SCOPE_INPUT { 1u32 } else { 0u32 }) }
     if sel == SEL_CAN_SYSTEM { return value(0u32) }
     if sel == SEL_LATENCY || sel == SEL_SAFETY { return value(0u32) }
-    if sel == SEL_CONTROLS { return empty() }
+    if sel == SEL_CONTROLS { return no_ids() }
     if sel == SEL_RATE { return real(SAMPLE_RATE) }
     if sel == SEL_RATES {
-        return words(16u32, [SAMPLE_RATE.to_bits(), SAMPLE_RATE.to_bits(), 0u64, 0u64, 0u64, 0u64, 0u64])
+        return array(16u32, 16u32, [SAMPLE_RATE.to_bits(), SAMPLE_RATE.to_bits(), 0u64, 0u64, 0u64, 0u64, 0u64])
     }
     if sel == SEL_HIDDEN { return value(0u32) }
     if sel == SEL_STEREO { return two(1u32, 1u32) }
@@ -183,7 +191,7 @@ fn stream_property(object: u32, sel: u32, live: Live) -> Reply {
     if sel == SEL_BASE_CLASS { return value(CLASS_OBJECT) }
     if sel == SEL_CLASS { return value(CLASS_STREAM) }
     if sel == SEL_OWNER { return value(OBJ_DEVICE) }
-    if sel == SEL_OWNED { return empty() }
+    if sel == SEL_OWNED { return no_ids() }
     if sel == SEL_ACTIVE { return value(if input { live.active_in } else { live.active_out }) }
     if sel == SEL_DIRECTION { return value(if input { 1u32 } else { 0u32 }) }
     if sel == SEL_TERMINAL { return value(if input { TERMINAL_MICROPHONE } else { TERMINAL_SPEAKER }) }

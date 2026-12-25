@@ -173,6 +173,36 @@ static const Prop *find_prop(AudioObjectID o, AudioObjectPropertySelector s) {
     return NULL;
 }
 
+// 配列の属性の 1 要素の大きさ。値が 1 つの属性は 0。
+static UInt32 element_size(const Prop *p) {
+    switch (p->kind) {
+    case IDS: return sizeof(AudioObjectID);
+    case RANGE: return sizeof(AudioValueRange);
+    case RANGED: return sizeof(AudioStreamRangedDescription);
+    default: return 0;
+    }
+}
+
+// 配列は、呼び手のバッファに入る要素だけを書いて noErr を返す。
+static void check_truncation(const Prop *p, const AudioObjectPropertyAddress *a, UInt32 element, UInt32 want) {
+    unsigned char full[128];
+    UInt32 used = 999;
+    CHECK(D->GetPropertyData(drv, p->obj, 0, a, 0, NULL, sizeof full, &used, full) == 0 && used == want, "full array sel %x", p->sel);
+    for (UInt32 cap = 0; cap <= want + element; cap++) {
+        UInt32 expect = cap / element * element;
+        if (expect > want) expect = want;
+        unsigned char *buf = guarded(cap);
+        used = 999;
+        OSStatus e = D->GetPropertyData(drv, p->obj, 0, a, 0, NULL, cap, &used, buf);
+        CHECK(e == 0 && used == expect, "cap %u obj %u sel %x -> %x used %u != %u", cap, p->obj, p->sel, e, used, expect);
+        if (e != 0 || used != expect) continue;
+        CHECK(!memcmp(buf, full, expect), "cap %u sel %x: wrong elements", cap, p->sel);
+        int untouched = 1;
+        for (UInt32 i = expect; i < cap; i++) if (buf[i] != 0xAB) untouched = 0;
+        CHECK(untouched, "cap %u sel %x: wrote past the last whole element", cap, p->sel);
+    }
+}
+
 static void test_each_property(void) {
     for (size_t i = 0; i < NPROPS; i++) {
         const Prop *p = &props[i];
@@ -196,7 +226,9 @@ static void test_each_property(void) {
             e = D->GetPropertyData(drv, p->obj, 0, &a, qs, q, sizeof big, &used, big);
             CHECK(e == 0 && used == want && big[want] == 0xCD, "get big obj %u sel %x", p->obj, p->sel);
             if (e == 0 && p->kind == STR) CFRelease(*(CFStringRef *)big);
-            if (want > 0) {
+            UInt32 element = element_size(p);
+            if (element) check_truncation(p, &a, element, want);
+            else if (want > 0) {
                 for (UInt32 small = 0; small < want; small += (want > 1 ? want - 1 : 1)) {
                     unsigned char guard[128];
                     memset(guard, 0xEE, sizeof guard);
