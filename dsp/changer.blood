@@ -184,10 +184,11 @@ priv fn Changer.ramp_at(c: Changer, d: f64) -> f32 {
 
 /// 4 点 Catmull-Rom。整数位置では標本そのものを返す。
 priv fn read(ring: [f32], at: f64) -> f32 {
-    if !(at >= 1.0) { return 0.0 }
+    if !(at >= 0.0) { return 0.0 }
     let i = at.to_u64()
     let t = (at - i.to_f64()).to_f32()
-    let ym1 = ring[(i - 1) & MASK]
+    // 先頭を 0 にすると、流し始めに段ができる。まだ書いていない輪の末尾は 0。
+    let ym1 = ring[(i + MASK) & MASK]
     let y0 = ring[i & MASK]
     let y1 = ring[(i + 1) & MASK]
     let y2 = ring[(i + 2) & MASK]

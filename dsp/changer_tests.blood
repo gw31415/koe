@@ -328,3 +328,38 @@ test "48kHz でない入力でも落ちず、有限の値を出す" {
         assert k > 100
     }
 }
+
+test "48kHz でない入力でも pitch 0・formant 0 は波形を崩さない" {
+    provide { std.sys.Host } {
+    for rate in [8000u32, 16000, 24000, 44100, 96000] {
+        let step = rate.to_f64() / 48000.0
+        let x: Vec<f32> = [(0.5 * std.f64.sin(std.f64.TAU * 110.0 * i.to_f64() / rate.to_f64())).to_f32() for i in 0..rate.to_u64() * 2]
+        let c = Changer.new(rate)
+        let out: Vec<f32> = Vec.filled(32, 0.0)
+        let end = 0.0
+        let at: u64 = 0
+        let prev: f32 = 0.0
+        let worst: f32 = 0.0
+        let worst_at: u64 = 0
+        let n: u64 = 0
+        while at + 96 <= x.len() {
+            end += 32.0 * step
+            let take = end.to_u64() - at
+            c.push(x[at..at + take])
+            at += take
+            c.pull(mut out, end)
+            for i in 0..out.len() {
+                if n > 24000 && (out[i] - prev).abs() > worst {
+                    worst = (out[i] - prev).abs()
+                    worst_at = n
+                }
+                prev = out[i]
+                n += 1
+            }
+        }
+        let limit = (0.5 * std.f64.TAU * 110.0 / 48000.0 * 1.15).to_f32()
+        std.sys.Stdio.eprintln("rate=$rate worst=$worst limit=$limit at=$worst_at")
+        assert worst <= limit
+    }
+    }
+}
