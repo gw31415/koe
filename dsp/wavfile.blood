@@ -1,0 +1,88 @@
+namespace dsp
+
+pub struct BadWav { pub why: str }
+
+pub struct Audio {
+    pub rate: u32
+    pub samples: Vec<f32>
+}
+
+priv fn u16_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8)
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 {
+    u16_at(b, at) | (u16_at(b, at + 2) << 16)
+}
+
+priv fn tag_is(b: [u8], at: u64, tag: str) -> bool {
+    for k in 0..4 {
+        if b[at + k] != tag.byte(k) { return false }
+    }
+    true
+}
+
+/// PCM16/24 と float32 の WAV を読む。多チャンネルは最初の 1 本。
+pub fn parse_wav(b: [u8]) -> Audio fails { BadWav } {
+    if b.len() < 12 || !tag_is(b, 0, "RIFF") || !tag_is(b, 8, "WAVE") { fail BadWav { why: "not a RIFF WAVE" } }
+    let at: u64 = 12
+    let format: u32 = 0
+    let channels: u32 = 0
+    let rate: u32 = 0
+    let bits: u32 = 0
+    while at + 8 <= b.len() {
+        let size = u32_at(b, at + 4).to_u64()
+        let body = at + 8
+        if tag_is(b, at, "fmt ") && size >= 16 && body + 16 <= b.len() {
+            format = u16_at(b, body)
+            channels = u16_at(b, body + 2)
+            rate = u32_at(b, body + 4)
+            bits = u16_at(b, body + 14)
+            if format == 0xfffe && size >= 40 && body + 26 <= b.len() { format = u16_at(b, body + 24) }
+        }
+        if tag_is(b, at, "data") {
+            let float = format == 3 && bits == 32
+            if !(float || (format == 1 && (bits == 16 || bits == 24))) || channels == 0 { fail BadWav { why: "unsupported format" } }
+            let width = bits.to_u64() / 8
+            let frame = width * channels.to_u64()
+            let have = std.num.min(size, b.len() - body)
+            let samples: Vec<f32> = Vec.with_capacity(have / frame)
+            for i in 0..have / frame {
+                let p = body + i * frame
+                if float {
+                    samples.push(std.f32.from_bits(u32_at(b, p)))
+                } else if bits == 16 {
+                    samples.push((u16_at(b, p).to_i32() << 16 >> 16).to_f32() / 32768.0)
+                } else {
+                    let v = u16_at(b, p) | (b[p + 2].to_u32() << 16)
+                    samples.push((v.to_i32() << 8 >> 8).to_f32() / 8388608.0)
+                }
+            }
+            return Audio { rate, samples }
+        }
+        at = body + size + size % 2
+    }
+    fail BadWav { why: "no data chunk" }
+}
+
+/// モノラル float32 の WAV にする。
+pub fn encode_wav(rate: u32, samples: [f32]) -> Vec<u8> {
+    let data = (samples.len() * 4).to_u32()
+    let out = std.bytes.Bytes.with_capacity(samples.len() * 4 + 44)
+    out.push_str("RIFF")
+    out.push_u32_le(data + 36)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(3)
+    out.push_u16_le(1)
+    out.push_u32_le(rate)
+    out.push_u32_le(rate * 4)
+    out.push_u16_le(4)
+    out.push_u16_le(32)
+    out.push_str("data")
+    out.push_u32_le(data)
+    for i in 0..samples.len() {
+        out.push_u32_le(samples[i].to_bits())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,289 @@
+namespace dsp
+
+const DEC_MASK: u64 = 4095
+const MARKS: u64 = 64
+const MARK_MASK: u64 = 63
+/// 600Hz と 65Hz の周期(48kHz)。
+const MIN_PERIOD: u64 = 80
+const MAX_PERIOD: u64 = 738
+const MIN_LAG: u64 = 20
+const MAX_LAG: u64 = 185
+/// 窓を周期に合わせると、高い声の候補で声道の共鳴 1 周期ぶんが似て見える。下限を置く。
+const MIN_WINDOW: u64 = 384
+const DEC_MIN_WINDOW: u64 = 96
+const HOP: u64 = 64
+const ONSET: u64 = 24
+
+/// 過去の入力だけから周期と声門マークを推定する。状態は入力位置だけで決まる
+/// (ブロックの切り方によらない)。
+pub struct Analysis {
+    pub next: u64
+    pub voiced: bool
+    pub period: f32
+    pub mark_count: u64
+    priv chain_start: u64
+    priv marks: Vec<f64>
+    priv hp: Vec<f32>
+    priv dec: Vec<f32>
+    priv score: Vec<f32>
+    priv x1: f32
+    priv y1: f32
+    priv jump: f32
+}
+
+pub fn Analysis.new() -> Analysis {
+    Analysis {
+        next: 0,
+        voiced: false,
+        period: 320.0,
+        mark_count: 0,
+        chain_start: 0,
+        marks: Vec.filled(MARKS, 0.0),
+        hp: Vec.filled(RING, 0.0),
+        dec: Vec.filled(DEC_MASK + 1, 0.0),
+        score: Vec.filled(MAX_LAG + 2, 0.0),
+        x1: 0.0,
+        y1: 0.0,
+        jump: 0.0,
+    }
+}
+
+pub fn Analysis.chain_len(a: Analysis) -> u64 {
+    a.mark_count - a.chain_start
+}
+
+pub fn Analysis.mark(a: Analysis, n: u64) -> f64 {
+    a.marks[n & MARK_MASK]
+}
+
+pub fn Analysis.newest_mark_at_or_before(a: Analysis, bound: f64) -> Option<f64> {
+    let have = std.num.min(a.chain_len(), MARKS)
+    for k in 0..have {
+        let m = a.mark(a.mark_count - 1 - k)
+        if m <= bound { return .Some(m) }
+    }
+    .None
+}
+
+/// 入力を 1 サンプル進める。
+pub fn Analysis.step(mut a: Analysis, ring: [f32]) {
+    let i = a.next
+    a.next += 1
+    let x = ring[i & MASK]
+    // 解析側だけの高域通過。音の経路には掛けない。
+    let y = x - a.x1 + 0.995 * a.y1
+    a.x1 = x
+    a.y1 = if y.abs() < 1.0e-20 { 0.0 } else { y }
+    a.hp[i & MASK] = a.y1
+    if i % 4 == 3 {
+        a.dec[(i / 4) & DEC_MASK] = (a.hp[i & MASK] + a.hp[(i - 1) & MASK] + a.hp[(i - 2) & MASK] + a.hp[(i - 3) & MASK]) * 0.25
+    }
+    if i % HOP == HOP - 1 {
+        a.estimate(i)
+    }
+    if a.voiced {
+        a.track(i)
+    }
+}
+
+priv fn Analysis.estimate(mut a: Analysis, i: u64) {
+    if i < 2 * MIN_WINDOW { return }
+    let level = energy(a.hp, i + 1 - MIN_WINDOW, MIN_WINDOW, MASK) / MIN_WINDOW.to_f32()
+    if level < 4.0e-6 {
+        a.voiced = false
+        return
+    }
+    let lag = a.coarse(i / 4)
+    if lag == 0 {
+        a.voiced = false
+        return
+    }
+    let (period, r) = a.refine(i, 4 * lag)
+    let threshold: f32 = if a.voiced { 0.5 } else { 0.65 }
+    if period == 0.0 || r < threshold {
+        a.voiced = false
+        return
+    }
+    if !a.voiced {
+        a.period = period
+        a.voiced = true
+        a.jump = 0.0
+        a.chain_start = a.mark_count
+    } else if (period - a.period).abs() < 0.12 * a.period {
+        a.period = period
+        a.jump = 0.0
+    } else if (period - a.jump).abs() < 0.12 * period {
+        // 大きく飛んだ値は 2 回続けて出たときだけ信じる。
+        a.period = period
+        a.jump = 0.0
+    } else {
+        a.jump = period
+    }
+}
+
+/// 間引いた信号の正規化相互相関で候補の遅れを選ぶ。見つからなければ 0。
+priv fn Analysis.coarse(mut a: Analysis, k: u64) -> u64 {
+    let best: f32 = 0.0
+    let top: u64 = 0
+    for lag in MIN_LAG - 1..=MAX_LAG + 1 {
+        let w = std.num.max(lag, DEC_MIN_WINDOW)
+        let r = if k + 1 >= w + lag { ncc(a.dec, k + 1 - w, lag, w, DEC_MASK) } else { 0.0 }
+        a.score[lag] = r
+        if lag >= MIN_LAG && lag <= MAX_LAG { top = lag }
+    }
+    for lag in MIN_LAG..=top {
+        if a.score[lag] > best && a.is_peak(lag) { best = a.score[lag] }
+    }
+    if best < 0.3 { return 0 }
+    // 倍の周期を選ばないよう、十分高い山のうち短いほうを取る。
+    let pick: u64 = 0
+    for lag in MIN_LAG..=top {
+        if a.is_peak(lag) && a.score[lag] >= 0.87 * best {
+            pick = lag
+            break
+        }
+    }
+    if a.voiced && pick != 0 {
+        let prev = a.period * 0.25
+        let near: u64 = 0
+        for lag in MIN_LAG..=top {
+            if a.is_peak(lag) && (lag.to_f32() - prev).abs() < 0.2 * prev && (near == 0 || a.score[lag] > a.score[near]) {
+                near = lag
+            }
+        }
+        if near != 0 && a.score[near] > a.score[pick] - 0.08 { pick = near }
+    }
+    pick
+}
+
+priv fn Analysis.is_peak(a: Analysis, lag: u64) -> bool {
+    a.score[lag] >= a.score[lag - 1] && a.score[lag] >= a.score[lag + 1]
+}
+
+/// 元の速さで ±5 サンプルを詰め、放物線で小数の周期を出す。
+priv fn Analysis.refine(a: Analysis, i: u64, center: u64) -> (f32, f32) {
+    let lo = std.num.max(center - 5, MIN_PERIOD)
+    let hi = std.num.min(center + 5, MAX_PERIOD)
+    if lo > hi { return (0.0, 0.0) }
+    let best: f32 = -2.0
+    let at: u64 = lo
+    for lag in lo..=hi {
+        let w = std.num.max(lag, MIN_WINDOW)
+        if i + 1 < w + lag { continue }
+        let r = ncc(a.hp, i + 1 - w, lag, w, MASK)
+        if r > best {
+            best = r
+            at = lag
+        }
+    }
+    let w = std.num.max(at, MIN_WINDOW)
+    if i + 1 < w + at + 1 { return (at.to_f32(), best) }
+    let l = ncc(a.hp, i + 1 - w, at - 1, w, MASK)
+    let r = ncc(a.hp, i + 1 - w, at + 1, w, MASK)
+    let den = l - 2.0 * best + r
+    let frac = if den < -1.0e-9 { std.f32.clamp(0.5 * (l - r) / den, -0.5, 0.5) } else { 0.0 }
+    (at.to_f32() + frac, best)
+}
+
+priv fn Analysis.track(mut a: Analysis, i: u64) {
+    let period = a.period.to_f64()
+    let reach = (0.15 * period).to_u64()
+    if a.chain_len() == 0 {
+        let span = a.period.to_u64()
+        if i < span + LOOK + 2 * ONSET + 1024 { return }
+        let end = i - LOOK
+        a.push_mark(a.onset_peak(end - span, end).to_f64())
+        return
+    }
+    let prev = a.mark(a.mark_count - 1)
+    let guess = prev + period
+    if i.to_f64() < guess + LOOK.to_f64() { return }
+    let g = (guess + 0.5).to_u64()
+    let p = prev.to_u64()
+    let lo = g - reach
+    let hi = std.num.min(g + reach, i - ONSET)
+    let w1 = std.num.min(a.period.to_u64(), 240)
+    let best: f32 = -2.0
+    let at: u64 = g
+    for c in lo..=hi {
+        let r = match2(a.hp, c - w1, p - w1, w1 + ONSET)
+        if r > best {
+            best = r
+            at = c
+        }
+    }
+    // 似かただけで鎖をつなぐと位相が流れるので、声門の立ち上がりへ少しずつ寄せる。
+    let peak = a.onset_peak(at - reach, std.num.min(at + reach, i - ONSET))
+    let pull = std.f64.clamp(0.15 * (peak.to_f64() - at.to_f64()), -4.0, 4.0)
+    a.push_mark(at.to_f64() + std.f64.round(pull))
+    // 推定が遅れてマークが追いつけないときは、鎖を作り直す。
+    if a.mark(a.mark_count - 1) + 3.0 * period < i.to_f64() {
+        a.chain_start = a.mark_count
+    }
+}
+
+priv fn Analysis.push_mark(mut a: Analysis, at: f64) {
+    a.marks[a.mark_count & MARK_MASK] = at
+    a.mark_count += 1
+}
+
+/// 直後のエネルギーが直前よりいちばん増える位置。
+priv fn Analysis.onset_peak(a: Analysis, lo: u64, hi: u64) -> u64 {
+    let after: f32 = 0.0
+    let before: f32 = 0.0
+    for k in 0..ONSET {
+        after += slope2(a.hp, lo + k)
+        before += slope2(a.hp, lo - 1 - k)
+    }
+    let best = after - before
+    let at = lo
+    for m in lo + 1..=hi {
+        after += slope2(a.hp, m + ONSET - 1) - slope2(a.hp, m - 1)
+        before += slope2(a.hp, m - 1) - slope2(a.hp, m - 1 - ONSET)
+        if after - before > best {
+            best = after - before
+            at = m
+        }
+    }
+    at
+}
+
+priv fn slope2(x: [f32], i: u64) -> f32 {
+    let d = x[i & MASK] - x[(i - 1) & MASK]
+    d * d
+}
+
+priv fn energy(x: [f32], from: u64, len: u64, mask: u64) -> f32 {
+    let e: f32 = 0.0
+    for k in 0..len {
+        let v = x[(from + k) & mask]
+        e += v * v
+    }
+    e
+}
+
+/// `from` から len と、その `lag` 前の len の正規化相互相関。
+priv fn ncc(x: [f32], from: u64, lag: u64, len: u64, mask: u64) -> f32 {
+    let xy: f32 = 0.0
+    let xx: f32 = 0.0
+    let yy: f32 = 0.0
+    for k in 0..len {
+        let u = x[(from + k) & mask]
+        let v = x[(from + k - lag) & mask]
+        xy += u * v
+        xx += u * u
+        yy += v * v
+    }
+    xy / std.f32.sqrt(xx * yy + 1.0e-20)
+}
+
+priv fn match2(x: [f32], u0: u64, v0: u64, len: u64) -> f32 {
+    let xy: f32 = 0.0
+    let xx: f32 = 0.0
+    for k in 0..len {
+        let u = x[(u0 + k) & MASK]
+        xy += u * x[(v0 + k) & MASK]
+        xx += u * u
+    }
+    xy / std.f32.sqrt(xx + 1.0e-20)
+}
