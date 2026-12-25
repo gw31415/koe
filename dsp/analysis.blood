@@ -16,6 +16,12 @@ const HOP: u64 = 64
 const ONSET: u64 = 24
 const MATCH_WINDOW: u64 = 240
 const SETTLE: u64 = 1024
+const VOICE_ON: f32 = 0.65
+const VOICE_OFF: f32 = 0.5
+/// 有声から無声へ落とすまでに、続けて外れる推定の回数。
+const HANG: u64 = 3
+/// 大きく飛んだ周期を捨てる幅。
+const JUMP: f32 = 0.12
 
 /// 過去の入力だけから周期と声門マークを推定する。状態は入力位置だけで決まる
 /// (ブロックの切り方によらない)。
@@ -45,6 +51,7 @@ pub struct Analysis {
     priv x1: f32
     priv y1: f32
     priv jump: f32
+    priv weak: u64
 }
 
 pub fn Analysis.new(rate: f64, look: u64) -> Analysis {
@@ -72,6 +79,7 @@ pub fn Analysis.new(rate: f64, look: u64) -> Analysis {
         x1: 0.0,
         y1: 0.0,
         jump: 0.0,
+        weak: 0,
     }
 }
 
@@ -127,20 +135,26 @@ priv fn Analysis.estimate(mut a: Analysis, i: u64) {
         return
     }
     let (period, r) = a.refine(i, 4 * lag)
-    let threshold: f32 = if a.voiced { 0.5 } else { 0.65 }
+    let threshold: f32 = if a.voiced { VOICE_OFF } else { VOICE_ON }
     if period == 0.0 || r < threshold {
-        a.voiced = false
+        // 低い声は 1 回だけ相関が落ちることがあり、そこで切ると鎖が作り直しになる。
+        if a.voiced && a.weak < HANG {
+            a.weak += 1
+        } else {
+            a.voiced = false
+        }
         return
     }
+    a.weak = 0
     if !a.voiced {
         a.period = period
         a.voiced = true
         a.jump = 0.0
         a.chain_start = a.mark_count
-    } else if (period - a.period).abs() < 0.12 * a.period {
+    } else if (period - a.period).abs() < JUMP * a.period {
         a.period = period
         a.jump = 0.0
-    } else if (period - a.jump).abs() < 0.12 * period {
+    } else if (period - a.jump).abs() < JUMP * period {
         // 大きく飛んだ値は 2 回続けて出たときだけ信じる。
         a.period = period
         a.jump = 0.0
@@ -228,7 +242,7 @@ priv fn Analysis.track(mut a: Analysis, i: u64) {
     let guess = prev + period
     if i.to_f64() < guess + a.look.to_f64() { return }
     let g = (guess + 0.5).to_u64()
-    let p = prev.to_u64()
+    let p = (prev + 0.5).to_u64()
     let lo = g - reach
     let onset = a.onset
     let hi = std.num.min(g + reach, i - onset)
@@ -242,10 +256,18 @@ priv fn Analysis.track(mut a: Analysis, i: u64) {
             at = c
         }
     }
-    // 似かただけで鎖をつなぐと位相が流れるので、声門の立ち上がりへ少しずつ寄せる。
-    let peak = a.onset_peak(at - reach, std.num.min(at + reach, i - onset))
-    let pull = std.f64.clamp(0.15 * (peak.to_f64() - at.to_f64()), -4.0, 4.0)
-    a.push_mark(at.to_f64() + std.f64.round(pull))
+    // 声門の立ち上がりへは寄せない。寄せるたびに間隔が揺れて、高さの揺れになる。
+    // 小数の位置は持ち越して、間隔が平均で正しくなるようにする。
+    let frac: f64 = 0.0
+    if at > lo && at < hi {
+        let l = match2(a.hp, at - 1 - w1, p - w1, w1 + onset)
+        let r = match2(a.hp, at + 1 - w1, p - w1, w1 + onset)
+        let den = l - 2.0 * best + r
+        if den < -1.0e-9 {
+            frac = std.f64.clamp((0.5 * (l - r) / den).to_f64(), -0.5, 0.5) + (prev - p.to_f64())
+        }
+    }
+    a.push_mark(at.to_f64() + frac)
     // 推定が遅れてマークが追いつけないときは、鎖を作り直す。
     if a.mark(a.mark_count - 1) + 3.0 * period < i.to_f64() {
         a.chain_start = a.mark_count
