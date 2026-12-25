@@ -78,19 +78,24 @@ pub fn get_data(
     let r: Reply = lookup(state, object, address, qualifier_size, qualifier)
     if r.code != OK { return r.code }
     if !qualifier_ok(read_address(address).selector, qualifier_size, qualifier) { return ERR_BAD_SIZE }
-    if capacity < r.size { return ERR_BAD_SIZE }
-    if r.size > 0u32 && out == 0u64 { return ERR_ILLEGAL }
+    // 配列は coreaudiod の期待どおり、入る要素だけを返す。値が 1 つの属性は切れない。
+    let size: u32 = r.size
+    if capacity < r.size {
+        if r.element == 0u32 { return ERR_BAD_SIZE }
+        size = capacity / r.element * r.element
+    }
+    if size > 0u32 && out == 0u64 { return ERR_ILLEGAL }
     if r.text != .None {
         wr64(out, make_text(r.text))
     } else {
         let w: [u64; 7] = r.words
-        for i in 0u32..(r.size / 4u32) {
+        for i in 0u32..(size / 4u32) {
             let word: u64 = w[(i / 2u32).to_u64()]
             let half: u64 = if i % 2u32 == 0u32 { word } else { word >> 32 }
             wr32(out + i.to_u64() * 4u64, half.to_u32())
         }
     }
-    wr32(out_size, r.size)
+    wr32(out_size, size)
     OK
 }
 
