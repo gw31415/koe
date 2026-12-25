@@ -2,58 +2,64 @@ namespace dsp
 
 pub struct Usage {}
 
-pub struct Timing {
-    pub calls: u64
-    pub max_ns: u64
-    pub sum_ns: u64
-}
-
-priv fn Timing.add(mut t: Timing, ns: u64) {
-    t.calls += 1
-    t.sum_ns += ns
-    t.max_ns = std.num.max(t.max_ns, ns)
-}
-
 /// 実時間と同じ順序(1 ブロック push してから同じ長さを pull)で全体を変換する。
-pub fn convert(mut c: Changer, x: [f32], mut y: [f32], block: u64, mut push: Timing, mut pull: Timing) requires block > 0 {
+/// `ns` には pull 1 回ごとの時間が入る。
+pub fn convert(mut c: Changer, x: [f32], mut y: [f32], block: u64, mut ns: Vec<u64>) requires block > 0 {
     let at: u64 = 0
     while at < x.len() {
         let end = std.num.min(at + block, x.len())
-        let t0 = std.perf.now_ns()
         c.push(x[at..end])
-        let t1 = std.perf.now_ns()
+        let t0 = std.perf.now_ns()
         c.pull(mut y[at..end], end.to_f64())
-        let t2 = std.perf.now_ns()
-        push.add(t1 - t0)
-        pull.add(t2 - t1)
+        ns.push(std.perf.now_ns() - t0)
         at = end
     }
 }
 
 pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, BadWav, Usage } {
     let a = std.os.args()
-    if a.len() != 4 && a.len() != 5 {
-        std.sys.Stdio.eprintln("usage: koe-wav in.wav out.wav <pitch> <formant> [block]")
+    if a.len() < 4 || a.len() > 6 {
+        std.sys.Stdio.eprintln("usage: koe-wav in.wav out.wav <pitch> <formant> [block [repeat]]")
         fail Usage {}
     }
     let pitch = std.num.parse_f64(a[2])?.to_f32()
     let formant = std.num.parse_f64(a[3])?.to_f32()
-    let block = if a.len() == 5 { std.num.parse_u64(a[4])? } else { 32 }
+    let block = if a.len() >= 5 { std.num.parse_u64(a[4])? } else { 32 }
+    let repeat = if a.len() == 6 { std.num.parse_u64(a[5])? } else { 1 }
     let bytes = std.sys.Fs.read(a[0])?
     let audio = parse_wav(bytes)?
-    if audio.rate != 48000 || block == 0 {
-        std.sys.Stdio.eprintln("koe-wav: 48000Hz の WAV と 1 以上の block が要る")
+    if audio.rate != 48000 || block == 0 || repeat == 0 {
+        std.sys.Stdio.eprintln("koe-wav: 48000Hz の WAV と 1 以上の block・repeat が要る")
         fail Usage {}
     }
-    let c = Changer.new(audio.rate)
-    c.set(pitch, formant)
     let y: Vec<f32> = Vec.filled(audio.samples.len(), 0.0)
-    let push = Timing { calls: 0, max_ns: 0, sum_ns: 0 }
-    let pull = Timing { calls: 0, max_ns: 0, sum_ns: 0 }
-    convert(mut c, audio.samples, mut y, block, mut push, mut pull)
+    // 同じ番号の呼び出しは毎回同じ計算をする。回をまたいだ最小を取ると割り込みぶんが落ちる。
+    let best: Vec<u64> = []
+    let raw_max: u64 = 0
+    let latency: u64 = 0
+    for r in 0..repeat {
+        let c = Changer.new(audio.rate)
+        c.set(pitch, formant)
+        latency = c.latency_samples()
+        let ns: Vec<u64> = Vec.with_capacity(audio.samples.len() / block + 1)
+        convert(mut c, audio.samples, mut y, block, mut ns)
+        for i in 0..ns.len() {
+            raw_max = std.num.max(raw_max, ns[i])
+            if r == 0 {
+                best.push(ns[i])
+            } else {
+                best[i] = std.num.min(best[i], ns[i])
+            }
+        }
+    }
     std.sys.Fs.write(a[1], encode_wav(audio.rate, y))?
-    let calls = std.num.max(pull.calls, 1)
-    std.sys.Stdio.eprintln("latency_samples=${c.latency_samples()} block=$block calls=${pull.calls}")
-    std.sys.Stdio.eprintln("pull_max_us=${pull.max_ns.to_f64() / 1000.0} pull_mean_us=${pull.sum_ns.to_f64() / calls.to_f64() / 1000.0}")
-    std.sys.Stdio.eprintln("push_max_us=${push.max_ns.to_f64() / 1000.0} push_mean_us=${push.sum_ns.to_f64() / calls.to_f64() / 1000.0}")
+    let worst: u64 = 0
+    let sum: u64 = 0
+    for i in 0..best.len() {
+        worst = std.num.max(worst, best[i])
+        sum += best[i]
+    }
+    let calls = std.num.max(best.len(), 1)
+    std.sys.Stdio.eprintln("latency_samples=$latency block=$block calls=${best.len()} repeat=$repeat")
+    std.sys.Stdio.eprintln("pull_max_us=${worst.to_f64() / 1000.0} pull_mean_us=${sum.to_f64() / calls.to_f64() / 1000.0} pull_raw_max_us=${raw_max.to_f64() / 1000.0}")
 }

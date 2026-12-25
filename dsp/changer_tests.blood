@@ -43,9 +43,8 @@ priv fn run(x: [f32], pitch: f32, formant_st: f32, block: u64) -> Vec<f32> {
     let c = Changer.new(48000)
     c.set(pitch, formant_st)
     let y: Vec<f32> = Vec.filled(x.len(), 0.0)
-    let push = Timing { calls: 0, max_ns: 0, sum_ns: 0 }
-    let pull = Timing { calls: 0, max_ns: 0, sum_ns: 0 }
-    convert(mut c, x, mut y, block, mut push, mut pull)
+    let ns: Vec<u64> = []
+    convert(mut c, x, mut y, block, mut ns)
     y
 }
 
