@@ -1,0 +1,5 @@
+Package {
+    name: "dsp"
+    entry: "dsp.main"
+    caps: [.Fs, .Stdio, .Env]
+}
