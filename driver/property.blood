@@ -67,7 +67,6 @@ pub enum Text {
 }
 
 /// 属性 1 つぶんの答え。`words` はそのままのバイト列(リトルエンディアン)。
-@derive(Copy)
 pub struct Reply {
     code: i32
     size: u32
