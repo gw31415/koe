@@ -143,7 +143,8 @@ priv fn internal() -> u8 needs { std.Unsafe, koe.Libc, koe.Heap, koe.Atom, koe.B
     }
     let link = koe.Libc.calloc(1, koe.LINK_BYTES)
     let engine = koe.Libc.calloc(1, std.mem.size_of<koe.Engine>())
-    let sup = koe.Supervisor.new(link, engine, attach.control, koe.ticks_per_second())
+    let sup = koe.Supervisor.new(link, engine, attach.control, koe.ticks_per_second(), koe.Libc.calloc(1, 8))
+    sup.watch()
     let state = sup.tick()
     if !sup.running {
         say(if state == .NoKoe { "仮想デバイス Koe が入っていません。" } else { "使えるマイクがありません。" })

@@ -34,6 +34,11 @@ pub struct Running {
 }
 
 pub service Audio {
+    /// 装置の一覧か既定の入力が変わったら、番地 `changed` に 1 を書く。
+    fn watch(changed: u64);
+    /// 使っているマイクの標本化周波数か生死が変わったら同じく 1 を書く。
+    fn watch_mic(device: u32, changed: u64);
+    fn unwatch_mic(device: u32, changed: u64);
     fn devices() -> Vec<Device>;
     fn default_input() -> u32;
     fn sample_rate(device: u32) -> f64;

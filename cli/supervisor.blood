@@ -7,6 +7,8 @@ const MAX_FRAMES: u32 = 1024
 /// 主スレッドは 100ms ごとに見る。
 const SETTLE_TICKS: u64 = 10
 const STALL_TICKS: u64 = 20
+/// 始められなかったときは、通知が無くてもこの回数のあとにもう一度試す。
+const RETRY_TICKS: u64 = 10
 
 @derive(Copy, Eq)
 pub enum State {
@@ -34,9 +36,14 @@ pub struct Supervisor {
     pub seen_overloads: u64
     pub seen_blocks: u64
     pub stalled: u64
+    /// 通知が 1 を書く番地。`link` は繋ぎ直すたびに消すので、外に置く。
+    pub changed: u64
+    pub dirty: bool
+    pub retry: u64
+    pub last: State
 }
 
-pub fn Supervisor.new(link: u64, engine: u64, control: u64, ticks_per_second: f64) -> Supervisor {
+pub fn Supervisor.new(link: u64, engine: u64, control: u64, ticks_per_second: f64, changed: u64) -> Supervisor {
     Supervisor {
         link,
         engine,
@@ -54,6 +61,10 @@ pub fn Supervisor.new(link: u64, engine: u64, control: u64, ticks_per_second: f6
         seen_overloads: 0,
         seen_blocks: 0,
         stalled: 0,
+        changed,
+        dirty: true,
+        retry: 0,
+        last: .Waiting,
     }
 }
 
@@ -87,6 +98,7 @@ priv fn frames_for(device: u32, scale: u32) -> u32 needs { Audio } {
 
 pub fn Supervisor.stop(mut s: Supervisor) needs { Audio, Libc } {
     if !s.running { return }
+    Audio.unwatch_mic(s.run.mic, s.changed)
     Audio.stop(s.run)
     if Audio.alive(s.run.mic) { Audio.set_buffer_frames(s.run.mic, s.mic_before) }
     if Audio.alive(s.run.out) { Audio.set_buffer_frames(s.run.out, s.out_before) }
@@ -103,6 +115,7 @@ priv fn Supervisor.start(mut s: Supervisor, mic: u32, out: u32, rate: u32) -> bo
     Audio.set_buffer_frames(mic, frames_for(mic, s.scale))
     Audio.set_buffer_frames(out, frames_for(out, s.scale))
     if Audio.start(mic, out, s.link, s.engine) is .Some(run) {
+        Audio.watch_mic(mic, s.changed)
         s.run = run
         s.running = true
         s.rate = rate
@@ -118,8 +131,20 @@ priv fn Supervisor.start(mut s: Supervisor, mic: u32, out: u32, rate: u32) -> bo
     false
 }
 
-/// 装置の様子を見て、必要なら繋ぎ直す。
-pub fn Supervisor.tick(mut s: Supervisor) -> State needs { Audio, Libc, Boot, Atom, std.Unsafe } {
+pub fn Supervisor.watch(s: Supervisor) needs { Audio } {
+    Audio.watch(s.changed)
+}
+
+/// マイクが申告している、装置の中の遅れ(ms)。
+pub fn Supervisor.declared_ms(s: Supervisor) -> f64 needs { Audio } {
+    if !s.running { return 0.0 }
+    let r = Audio.reported(s.run.mic, true)
+    (r.latency + r.safety + r.stream).to_f64() / s.rate.to_f64() * 1000.0
+}
+
+/// 装置を読み直し、使う組が変わっていれば繋ぎ直す。
+priv fn Supervisor.reconcile(mut s: Supervisor) -> State needs { Audio, Libc, Boot, std.Unsafe } {
+    s.retry = 0
     let devices = Audio.devices()
     let .Some(k) = find_koe(devices) else {
         s.stop()
@@ -132,28 +157,61 @@ pub fn Supervisor.tick(mut s: Supervisor) -> State needs { Audio, Libc, Boot, At
     }
     let mic = devices[i].id
     let rate = (Audio.sample_rate(mic) + 0.5).to_u32()
+    if s.running && (mic != s.run.mic || out != s.run.out || rate != s.rate || !Audio.alive(mic)) {
+        s.stop()
+    }
+    if s.running { return .Running }
+    if rate < 8000 || rate > 96000 || !s.start(mic, out, rate) {
+        s.retry = RETRY_TICKS
+        return .Waiting
+    }
+    s.name = devices[i].name.clone()
+    .Started
+}
+
+/// 100ms ごとに呼ぶ。装置を読み直すのは通知が来たときと、止まった・始められなかったときだけ。
+pub fn Supervisor.tick(mut s: Supervisor) -> State needs { Audio, Libc, Boot, Atom, std.Unsafe } {
+    if Atom.load(s.changed) != 0 {
+        // 読み直すより先に下ろす。読んでいる間の通知を落とさないため。
+        Atom.store(s.changed, 0)
+        s.dirty = true
+    }
     if s.running {
         let blocks = Atom.load(s.link + L_BLOCKS)
         s.stalled = if blocks == s.seen_blocks { s.stalled + 1 } else { 0 }
         s.seen_blocks = blocks
-        if mic != s.run.mic || out != s.run.out || rate != s.rate || !Audio.alive(mic) || s.stalled >= STALL_TICKS {
+        if s.stalled >= STALL_TICKS {
             s.stop()
+            s.dirty = true
         }
     }
-    if !s.running {
-        if rate < 8000 || rate > 96000 || !s.start(mic, out, rate) { return .Waiting }
-        s.name = devices[i].name.clone()
+    if s.retry > 0 {
+        s.retry -= 1
+        if s.retry == 0 { s.dirty = true }
+    }
+    let state = s.last
+    if s.dirty {
+        s.dirty = false
+        state = s.reconcile()
+    }
+    if state == .Started {
+        s.last = .Running
         return .Started
     }
+    s.last = state
+    if s.running { s.watch_overload() }
+    state
+}
+
+priv fn Supervisor.watch_overload(mut s: Supervisor) needs { Audio, Atom } {
     s.age += 1
     let overloads = Atom.load(s.link + L_OVERLOADS)
     // 動き出し直後の取りこぼしは数えない。
     if s.age > SETTLE_TICKS && overloads > s.seen_overloads && s.age > s.grown_at + SETTLE_TICKS && MIN_FRAMES * s.scale < MAX_FRAMES {
         s.scale *= 2
         s.grown_at = s.age
-        Audio.set_buffer_frames(mic, frames_for(mic, s.scale))
-        Audio.set_buffer_frames(out, frames_for(out, s.scale))
+        Audio.set_buffer_frames(s.run.mic, frames_for(s.run.mic, s.scale))
+        Audio.set_buffer_frames(s.run.out, frames_for(s.run.out, s.scale))
     }
     s.seen_overloads = overloads
-    .Running
 }

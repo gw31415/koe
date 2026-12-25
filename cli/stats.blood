@@ -26,6 +26,12 @@ pub fn latency(link: u64, last: u64) -> Latency needs { Atom } {
     }
 }
 
+/// 小数 1 桁。
+pub fn ms1(v: f64) -> str {
+    let t = std.f64.round(v * 10.0).to_u64()
+    "${t / 10}.${t % 10}"
+}
+
 /// 小数 2 桁。
 pub fn ms(v: f64) -> str {
     let h = std.f64.round(v * 100.0).to_u64()

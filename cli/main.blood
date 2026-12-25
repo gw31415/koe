@@ -11,10 +11,18 @@ const HELP: str = """
 
 const NO_KOE: str = "仮想デバイス Koe が入っていません。入れ方は ~/ghq/local/koe/README.md の「入れ方」にあります。"
 
+const SILENT: str = "マイクの音が届いていません。システム設定 > プライバシーとセキュリティ > マイク で、このターミナルを許可してください。"
+
+const SLOW_MIC: str = "このマイクは装置の中の処理で遅れます。有線や USB のマイクだと短くなることがあります。"
+
+const SLOW_MIC_MS: f64 = 10.0
+const SILENT_TICKS: u64 = 30
+
 const TICK_NS: u64 = 100000000
 /// 繋いでから遅れを出すまでの回数。
 const REPORT_TICKS: u64 = 15
-const REPORT_GIVE_UP: u64 = 40
+/// 無応答で繋ぎ直す(20 回)より先に出す。後だと、コールバックが来ないときに一度も出ない。
+const REPORT_GIVE_UP: u64 = 18
 /// 1024 フレームで回していても 1.5 秒で届く数。
 const REPORT_BLOCKS: u64 = 50
 
@@ -55,15 +63,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Signals } {
     }
 }
 
-/// 繋いでから `ticks` 回目に出す「内部の遅れ」の行。まだ待つなら `None`。
-priv fn report_line(ticks: u64, l: Latency) -> Option<str> {
-    if ticks >= REPORT_TICKS && l.count >= REPORT_BLOCKS {
-        .Some("内部の遅れ: ${ms(l.median_ms)}ms(起動直後の実測の中央値)")
+/// 繋いでから `ticks` 回目に出す遅れの行。まだ待つなら `None`。
+/// koe の分だけを出すと、装置の中で遅れるマイクで実際より短く見える。
+priv fn report_line(ticks: u64, l: Latency, mic_ms: f64) -> Option<str> {
+    let ours = if ticks >= REPORT_TICKS && l.count >= REPORT_BLOCKS {
+        "${ms1(l.median_ms)}ms(実測)"
     } else if ticks >= REPORT_GIVE_UP {
-        .Some("内部の遅れ: 未測定(マイクの音が届いていません)")
+        "未測定"
     } else {
-        .None
+        return .None
     }
+    let line = "遅れ: koe $ours + マイク自体 ${ms1(mic_ms)}ms(装置の申告)"
+    .Some(if mic_ms > SLOW_MIC_MS { "$line\n$SLOW_MIC" } else { line })
 }
 
 priv fn say(line: str) needs { std.sys.Stdio } {
@@ -78,7 +89,9 @@ pub fn serve(control: u64) -> u8 needs { std.Unsafe, Libc, Atom, Boot, Audio, st
     // どちらもプロセスの終わりまで持つ。遅れて走るコールバックが触っても壊れないように。
     let link = Libc.calloc(1, LINK_BYTES)
     let engine = Libc.calloc(1, std.mem.size_of<Engine>())
-    let sup = Supervisor.new(link, engine, control, ticks_per_second())
+    let sup = Supervisor.new(link, engine, control, ticks_per_second(), Libc.calloc(1, 8))
+    // 読む前に登録して、間の変化を落とさない。
+    sup.watch()
     let state = sup.tick()
     if state == .NoKoe {
         std.sys.Stdio.eprintln(NO_KOE)
@@ -96,6 +109,10 @@ pub fn serve(control: u64) -> u8 needs { std.Unsafe, Libc, Atom, Boot, Audio, st
     let since: u64 = 0
     let reported = false
     let shown: State = .Running
+    let mic_ms: f64 = 0.0
+    let quiet: u64 = 0
+    // 一度でも音が届けば許可はあるので、以後は見ない。
+    let permission_settled = false
     loop (first: bool = true) {
         if !first {
             let got = try {
@@ -112,15 +129,25 @@ pub fn serve(control: u64) -> u8 needs { std.Unsafe, Libc, Atom, Boot, Audio, st
             say("${values_line(control)}")
             since = 0
             reported = false
+            mic_ms = sup.declared_ms()
         } else if state != .Running && state != shown {
             say(if state == .NoKoe { "Koe が見えなくなりました。戻るのを待っています。" } else { "使えるマイクを待っています。" })
         }
         shown = state
         if sup.running && !reported {
             since += 1
-            if report_line(since, latency(link, 1500)) is .Some(line) {
+            if report_line(since, latency(link, 1500), mic_ms) is .Some(line) {
                 say(line)
                 reported = true
+            }
+        }
+        if sup.running && !permission_settled {
+            quiet += 1
+            if Atom.load(link + L_HEARD) != 0 {
+                permission_settled = true
+            } else if quiet >= SILENT_TICKS {
+                say(SILENT)
+                permission_settled = true
             }
         }
         continue(false)

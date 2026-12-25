@@ -48,6 +48,8 @@ pub extern service Procs {
     fn out() -> std.ffi.CFn<fn(u32, u64, u64, u64, u64, u64, mut Engine) -> i32>;
     @c_symbol("koe_overload")
     fn overload() -> std.ffi.CFn<fn(u32, u32, u64, u64) -> i32>;
+    @c_symbol("koe_changed")
+    fn changed() -> std.ffi.CFn<fn(u32, u32, u64, u64) -> i32>;
 }
 
 /// 属性の読み書きに使う 1 枚。先頭 8 バイトは大きさ、残りが値。主スレッドだけが使う。
@@ -119,6 +121,27 @@ pub fn use_own_notification_thread() needs { std.Unsafe, Libc, Ca, Heap } {
 }
 
 pub layer Audio.CoreAudio: Audio needs { std.Unsafe, Libc, Heap, Ca, Procs } {
+    fn watch(changed: u64) {
+        for selector in [P_DEVICES, P_DEFAULT_INPUT] {
+            let a = address(selector, SCOPE_GLOBAL)
+            let _ = Ca.add_listener(SYSTEM, mut a, Procs.changed().raw(), changed)
+        }
+    }
+
+    fn watch_mic(device: u32, changed: u64) {
+        for selector in [P_RATE, P_ALIVE] {
+            let a = address(selector, SCOPE_GLOBAL)
+            let _ = Ca.add_listener(device, mut a, Procs.changed().raw(), changed)
+        }
+    }
+
+    fn unwatch_mic(device: u32, changed: u64) {
+        for selector in [P_RATE, P_ALIVE] {
+            let a = address(selector, SCOPE_GLOBAL)
+            let _ = Ca.remove_listener(device, mut a, Procs.changed().raw(), changed)
+        }
+    }
+
     fn devices() -> Vec<Device> {
         let at = Libc.calloc(1, BOX_BYTES)
         let out: Vec<Device> = []

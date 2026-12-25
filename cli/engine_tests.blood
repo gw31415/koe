@@ -266,3 +266,23 @@ test "値の変更は次の 1 ブロックから効く" {
         assert formant == 0.5
     } }
 }
+
+priv fn hears(samples: [u32]) -> u64 needs { std.Unsafe, Libc, Atom } {
+    let link = Libc.calloc(1, LINK_BYTES)
+    let data = Libc.calloc(1, 4096)
+    for i in 0..samples.len() {
+        wr32(data + i * 4, samples[i])
+    }
+    mic_block(link, data, 1, samples.len(), 0, 0)
+    Atom.load(link + L_HEARD)
+}
+
+test "0 でない標本が届いたことをマイクの IOProc が残す" {
+    provide { std.Unsafe } { provide { Libc, Atom } {
+        assert hears([0u32, 0, 0, 0]) == 0
+        // -0.0
+        assert hears([0u32, 0x8000_0000, 0, 0]) == 0
+        assert hears([0u32, 0, 0, 1]) == 1
+        assert hears([0xBF00_0000u32, 0]) == 1
+    } }
+}

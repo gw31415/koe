@@ -62,6 +62,13 @@ pub fn koe_overload(_object: u32, _count: u32, _addresses: u64, link: u64) -> i3
     0i32
 }
 
+/// 装置の一覧などが変わった通知。読み直しは主スレッドがする。
+@c_fn("koe_changed")
+pub fn koe_changed(_object: u32, _count: u32, _addresses: u64, changed: u64) -> i32 {
+    provide { Atom } { Atom.store(changed, 1) }
+    0i32
+}
+
 @c_fn("koe_engine_init")
 pub fn koe_engine_init(link: u64, control: u64, ticks_per_second: f64, mic_rate: u32, mut e: Engine) {
     e = Engine.new(link, control, ticks_per_second, mic_rate)
