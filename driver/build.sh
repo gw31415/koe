@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 bundle=build/Koe.driver
 rm -rf "$bundle"
 mkdir -p "$bundle/Contents/MacOS"
-nice -n 10 blood build . --emit cdylib -o "$bundle/Contents/MacOS/Koe"
+nice -n 10 blood build koe_driver --release --emit cdylib -o "$bundle/Contents/MacOS/Koe"
 cp Info.plist "$bundle/Contents/Info.plist"
 plutil -lint "$bundle/Contents/Info.plist" >/dev/null
 # blood build が隣に置くものは束の封印に入れない。

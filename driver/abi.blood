@@ -38,9 +38,12 @@ pub const AT_ACTIVE_OUT: u64 = 32
 pub const AT_ANCHOR: u64 = 40
 pub const AT_TICKS_PER_FRAME: u64 = 48
 pub const AT_NOTIFY_ADDR: u64 = 64
+pub const AT_CONTROL: u64 = 80 // control.c の Control (16 bytes)
+pub const AT_NEXT: u64 = 96
 pub const AT_VTABLE: u64 = 128
+pub const AT_MONITOR: u64 = 512 // monitor.c の Monitor
 pub const AT_RING: u64 = 4096
-pub const STATE_BYTES: u64 = 528384
+pub const AT_TEMPLATE: u64 = 528384
 
 @repr(C) @derive(Copy)
 pub struct Address {
@@ -63,6 +66,11 @@ pub struct Timebase {
 
 pub extern service Sys {
     fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn copy(dst: u64, src: u64, n: u64) -> u64 = "memcpy";
+    fn monitor_client(at: u64, info: u64, add: u32) = "koe_monitor_client";
+    fn monitor_running(at: u64, client: u32, start: u32, running: u32) = "koe_monitor_running";
+    fn advance(at: u64, input: i64, end: u64, frames: u32) -> u32 = "koe_monitor_advance";
+    fn current(at: u64) -> u64 = "koe_current";
     fn memset(dst: u64, byte: i32, n: u64) -> u64 = "memset";
     fn now() -> u64 = "mach_absolute_time";
     fn timebase(mut info: Timebase) -> i32 = "mach_timebase_info";
@@ -71,6 +79,10 @@ pub extern service Sys {
 }
 
 pub extern service Cf {
+    fn copy_monitor(at: u64, pid: i32) -> u64 = "koe_copy_monitor";
+    fn set_monitor(at: u64, pid: i32, data: u64) -> i32 = "koe_set_monitor";
+    fn copy_mix(at: u64) -> u64 = "koe_copy_mix";
+    fn set_mix(at: u64, data: u64) -> i32 = "koe_set_mix";
     fn string(alloc: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
     fn equal(a: u64, b: u64) -> u8 = "CFEqual";
     fn release(obj: u64) = "CFRelease";

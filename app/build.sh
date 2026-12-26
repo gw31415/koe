@@ -15,8 +15,7 @@ xcrun clang -mmacosx-version-min=15.0 -O2 -c cli/shim.c -o app/build/shim.o
 xcrun swiftc -target arm64-apple-macos15.0 -O -import-objc-header cli/config.h app/*.swift app/build/shim.o -o "$app/Contents/MacOS/Koe"
 codesign --force --sign "Developer ID Application" --options runtime --timestamp "$app/Contents/Resources/Koe.driver"
 for item in "$app/Contents/Helpers/koe" "$app"; do
-  codesign --force --sign "Developer ID Application" --options runtime --timestamp --entitlements app/Audio.entitlements "$item"
-  codesign -d --entitlements - --xml "$item" 2>/dev/null | /usr/bin/python3 -c 'import plistlib, sys; sys.exit(plistlib.loads(sys.stdin.buffer.read()).get("com.apple.security.device.audio-input") is not True)'
+  codesign --force --sign "Developer ID Application" --options runtime --timestamp "$item"
 done
 codesign --verify --deep --strict "$app"
 ditto -c -k --keepParent "$app" app/build/Koe.zip

@@ -66,6 +66,7 @@ pub fn data_size(state: u64, object: u32, address: u64, qualifier_size: u32, qua
 
 pub fn get_data(
     state: u64,
+    pid: i32,
     object: u32,
     address: u64,
     qualifier_size: u32,
@@ -85,7 +86,11 @@ pub fn get_data(
         size = capacity / r.element * r.element
     }
     if size > 0u32 && out == 0u64 { return ERR_ILLEGAL }
-    if r.text != .None {
+    if read_address(address).selector == SEL_MONITOR {
+        wr64(out, Cf.copy_monitor(state + AT_MONITOR, pid))
+    } else if read_address(address).selector == SEL_MIX {
+        wr64(out, Cf.copy_mix(state + AT_CONTROL))
+    } else if r.text != .None {
         wr64(out, make_text(r.text))
     } else {
         let w: [u64; 7] = r.words
@@ -115,13 +120,25 @@ fn notify(state: u64, object: u32, sel: u32) needs { std.Unsafe, Host } {
     let _ = Host.properties_changed(rd64(host), host, object, 1u32, at)
 }
 
-pub fn set_data(state: u64, object: u32, address: u64, size: u32, data: u64) -> i32 needs { std.Unsafe, Cf, Host } {
+pub fn set_data(state: u64, pid: i32, object: u32, address: u64, size: u32, data: u64) -> i32 needs { std.Unsafe, Cf, Host } {
     if address == 0u64 || data == 0u64 { return ERR_ILLEGAL }
     let r: Reply = lookup(state, object, address, 0u32, 0u64)
     if r.code != OK { return r.code }
     let sel: u32 = read_address(address).selector
     if !settable(object, sel) { return ERR_UNSUPPORTED }
     if size < r.size { return ERR_BAD_SIZE }
+    if sel == SEL_MONITOR {
+        if size != r.size { return ERR_BAD_SIZE }
+        if Cf.set_monitor(state + AT_MONITOR, pid, rd64(data)) < 0 { return ERR_ILLEGAL }
+        return OK
+    }
+    if sel == SEL_MIX {
+        if size != r.size { return ERR_BAD_SIZE }
+        let changed = Cf.set_mix(state + AT_CONTROL, rd64(data))
+        if changed < 0 { return ERR_ILLEGAL }
+        if changed > 0 { notify(state, object, sel) }
+        return OK
+    }
     if sel == SEL_RATE { return if rdf64(data) == SAMPLE_RATE { OK } else { ERR_FORMAT } }
     if sel == SEL_ACTIVE {
         let at: u64 = state + (if object == OBJ_STREAM_IN { AT_ACTIVE_IN } else { AT_ACTIVE_OUT })

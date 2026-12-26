@@ -1,10 +1,7 @@
-/// `koe`: マイクの声を変えて仮想デバイス Koe へ書く実行ファイル。
+/// `koe`: 仮想デバイス Koe の変換設定を制御する。
 Package {
     name: "koe"
     entry: "koe.main"
-    deps: [
-        Dep { name: "dsp", source: .Path { path: "../dsp" }, caps: [.Env, .Fs, .Stdio] }
-    ]
     ffi: Ffi {
         symbols: [
             "@indirect",
@@ -29,7 +26,7 @@ Package {
             "usleep",
         ]
         macos: Link {
-            c_sources: ["shim.c"]
+            c_sources: ["shim.c", "driver.c"]
             frameworks: ["CoreAudio", "CoreFoundation"]
         }
     }

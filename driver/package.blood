@@ -1,6 +1,9 @@
 /// `koe_driver`: 仮想デバイス Koe の AudioServerPlugIn。
 Package {
     name: "koe_driver"
+    deps: [
+        Dep { name: "dsp", source: .Path { path: "../dsp" }, caps: [.Env, .Fs, .Stdio] }
+    ]
     ffi: Ffi {
         symbols: [
             "@indirect",
@@ -14,10 +17,12 @@ Package {
             "mach_absolute_time",
             "mach_timebase_info",
             "memset",
+            "memcpy",
             "os_unfair_lock_lock",
             "os_unfair_lock_unlock",
         ]
         macos: Link {
+            c_sources: ["control.c", "monitor.c"]
             frameworks: ["CoreFoundation"]
         }
     }

@@ -24,6 +24,7 @@ pub extern service Libc {
     fn open(path: std.ffi.CStr) -> i32 = "koe_open";
     fn close(fd: i32) -> i32 = "close";
     fn flock(fd: i32, operation: i32) -> i32 = "flock";
+    fn state_size(fd: i32) -> i64 = "koe_state_size";
     fn ftruncate(fd: i32, length: i64) -> i32 = "ftruncate";
     fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
     fn usleep(us: u32) -> i32 = "usleep";

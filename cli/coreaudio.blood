@@ -14,10 +14,8 @@ const P_STREAMS: u32 = 0x73746D23
 const P_RATE: u32 = 0x6E737274
 const P_BUFFER: u32 = 0x6673697A
 const P_BUFFER_RANGE: u32 = 0x66737A23
-const P_ALIVE: u32 = 0x6C69766E
 const P_LATENCY: u32 = 0x6C746E63
 const P_SAFETY: u32 = 0x73616674
-const P_OVERLOAD: u32 = 0x6F766572
 const UTF8: u32 = 0x08000100
 
 @repr(C) @derive(Copy)
@@ -31,25 +29,12 @@ pub extern service Ca {
     fn size(object: u32, mut address: PropertyAddress, qualifier_size: u32, qualifier: u64, out_size: u64) -> i32 = "AudioObjectGetPropertyDataSize";
     fn get(object: u32, mut address: PropertyAddress, qualifier_size: u32, qualifier: u64, io_size: u64, out: u64) -> i32 = "AudioObjectGetPropertyData";
     fn set(object: u32, mut address: PropertyAddress, qualifier_size: u32, qualifier: u64, size: u32, data: u64) -> i32 = "AudioObjectSetPropertyData";
-    fn add_listener(object: u32, mut address: PropertyAddress, proc: u64, client: u64) -> i32 = "AudioObjectAddPropertyListener";
-    fn remove_listener(object: u32, mut address: PropertyAddress, proc: u64, client: u64) -> i32 = "AudioObjectRemovePropertyListener";
     fn create_proc(device: u32, proc: u64, client: u64, out_id: u64) -> i32 = "AudioDeviceCreateIOProcID";
     fn destroy_proc(device: u32, id: u64) -> i32 = "AudioDeviceDestroyIOProcID";
     fn device_start(device: u32, id: u64) -> i32 = "AudioDeviceStart";
     fn device_stop(device: u32, id: u64) -> i32 = "AudioDeviceStop";
     fn string_get(string: u64, buffer: u64, size: i64, encoding: u32) -> u8 = "CFStringGetCString";
     fn release(object: u64) = "CFRelease";
-}
-
-pub extern service Procs {
-    @c_symbol("koe_mic_proc")
-    fn mic() -> std.ffi.CFn<fn(u32, u64, u64, u64, u64, u64, u64) -> i32>;
-    @c_symbol("koe_out_proc")
-    fn out() -> std.ffi.CFn<fn(u32, u64, u64, u64, u64, u64, mut Engine) -> i32>;
-    @c_symbol("koe_overload")
-    fn overload() -> std.ffi.CFn<fn(u32, u32, u64, u64) -> i32>;
-    @c_symbol("koe_changed")
-    fn changed() -> std.ffi.CFn<fn(u32, u32, u64, u64) -> i32>;
 }
 
 /// 属性の読み書きに使う 1 枚。先頭 8 バイトは大きさ、残りが値。主スレッドだけが使う。
@@ -120,28 +105,7 @@ pub fn use_own_notification_thread() needs { std.Unsafe, Libc, Ca, Heap } {
     Heap.free(at)
 }
 
-pub layer Audio.CoreAudio: Audio needs { std.Unsafe, Libc, Heap, Ca, Procs } {
-    fn watch(changed: u64) {
-        for selector in [P_DEVICES, P_DEFAULT_INPUT] {
-            let a = address(selector, SCOPE_GLOBAL)
-            let _ = Ca.add_listener(SYSTEM, mut a, Procs.changed().raw(), changed)
-        }
-    }
-
-    fn watch_mic(device: u32, changed: u64) {
-        for selector in [P_RATE, P_ALIVE] {
-            let a = address(selector, SCOPE_GLOBAL)
-            let _ = Ca.add_listener(device, mut a, Procs.changed().raw(), changed)
-        }
-    }
-
-    fn unwatch_mic(device: u32, changed: u64) {
-        for selector in [P_RATE, P_ALIVE] {
-            let a = address(selector, SCOPE_GLOBAL)
-            let _ = Ca.remove_listener(device, mut a, Procs.changed().raw(), changed)
-        }
-    }
-
+pub layer Audio.CoreAudio: Audio needs { std.Unsafe, Libc, Heap, Ca } {
     fn devices() -> Vec<Device> {
         let at = Libc.calloc(1, BOX_BYTES)
         let out: Vec<Device> = []
@@ -196,48 +160,6 @@ pub layer Audio.CoreAudio: Audio needs { std.Unsafe, Libc, Heap, Ca, Procs } {
         let a = address(P_BUFFER, SCOPE_GLOBAL)
         let _ = Ca.set(device, mut a, 0, 0, 4, at)
         Heap.free(at)
-    }
-
-    fn start(mic: u32, out: u32, link: u64, engine: u64) -> Option<Running> {
-        let at = Libc.calloc(1, BOX_BYTES)
-        let made_mic = Ca.create_proc(mic, Procs.mic().raw(), link, at) == 0
-        let made_out = Ca.create_proc(out, Procs.out().raw(), engine, at + 8) == 0
-        let run = Running { mic, out, mic_proc: rd64(at), out_proc: rd64(at + 8), link }
-        Heap.free(at)
-        let a = address(P_OVERLOAD, SCOPE_GLOBAL)
-        let _ = Ca.add_listener(mic, mut a, Procs.overload().raw(), link)
-        let _ = Ca.add_listener(out, mut a, Procs.overload().raw(), link)
-        if made_mic && made_out && Ca.device_start(mic, run.mic_proc) == 0 && Ca.device_start(out, run.out_proc) == 0 {
-            return .Some(run)
-        }
-        let _ = Ca.remove_listener(mic, mut a, Procs.overload().raw(), link)
-        let _ = Ca.remove_listener(out, mut a, Procs.overload().raw(), link)
-        if made_mic {
-            let _ = Ca.device_stop(mic, run.mic_proc)
-            let _ = Ca.destroy_proc(mic, run.mic_proc)
-        }
-        if made_out {
-            let _ = Ca.destroy_proc(out, run.out_proc)
-        }
-        .None
-    }
-
-    fn stop(running: Running) {
-        let _ = Ca.device_stop(running.out, running.out_proc)
-        let _ = Ca.device_stop(running.mic, running.mic_proc)
-        let _ = Ca.destroy_proc(running.out, running.out_proc)
-        let _ = Ca.destroy_proc(running.mic, running.mic_proc)
-        // 通知の clientData(link)は解放しない領域なので、装置が消えて外せなくても害はない。
-        let a = address(P_OVERLOAD, SCOPE_GLOBAL)
-        let _ = Ca.remove_listener(running.mic, mut a, Procs.overload().raw(), running.link)
-        let _ = Ca.remove_listener(running.out, mut a, Procs.overload().raw(), running.link)
-    }
-
-    fn alive(device: u32) -> bool {
-        let at = Libc.calloc(1, BOX_BYTES)
-        let alive = read_u32(at, device, P_ALIVE, SCOPE_GLOBAL) != 0
-        Heap.free(at)
-        alive
     }
 
     fn reported(device: u32, input: bool) -> Reported {

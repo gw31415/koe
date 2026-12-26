@@ -24,8 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         engine.start()
         if engine.needsDriver {
             let alert = NSAlert()
-            alert.messageText = "Install the Koe audio driver?"
-            alert.informativeText = "Koe needs a virtual microphone. macOS will ask for administrator approval. Audio will stop briefly during installation."
+            alert.messageText = "Install or update the Koe audio driver?"
+            alert.informativeText = "Koe processes audio routed to its virtual device. macOS will ask for administrator approval. Audio will stop briefly during installation."
             alert.addButton(withTitle: "Install…")
             alert.addButton(withTitle: "Not Now")
             NSApp.activate()
@@ -85,11 +85,11 @@ struct Panel: View {
             .padding(.horizontal, 18).frame(height: 44)
             Divider()
             if engine.needsDriver {
-                Button("Install Audio Driver…", action: engine.install).padding(.top, 12)
-            } else if engine.needsMicrophone {
-                Button("Allow Microphone in System Settings…") {
-                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
-                }.padding(.top, 12)
+                Button("Install or Update Audio Driver…", action: engine.install).padding(.top, 12)
+            }
+            if engine.connected {
+                Text("Route audio to Koe and select Koe as your microphone.")
+                    .font(.caption).foregroundStyle(.secondary).padding(.top, 10)
             }
             if let issue = engine.issue {
                 HStack {

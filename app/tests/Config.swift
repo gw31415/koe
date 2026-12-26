@@ -8,6 +8,16 @@ struct ConfigTests {
         defer { try? FileManager.default.removeItem(at: root) }
         setenv("HOME", root.path, 1)
         setenv("XDG_CONFIG_HOME", root.appending(path: "custom").path, 1)
+        let driver = root.appending(path: "Koe.driver")
+        let contents = driver.appending(path: "Contents")
+        try FileManager.default.createDirectory(at: contents.appending(path: "MacOS"), withIntermediateDirectories: true)
+        precondition(!Engine.hasCurrentDriver(at: driver.path))
+        try FileManager.default.createSymbolicLink(at: contents.appending(path: "MacOS/Koe"), withDestinationURL: URL(fileURLWithPath: "/usr/bin/true"))
+        for version in ["1", "2", "3", "4", "5", "6", "7"] {
+            let plist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleVersion": version], format: .xml, options: 0)
+            try plist.write(to: contents.appending(path: "Info.plist"))
+            precondition(Engine.hasCurrentDriver(at: driver.path) == (["6", "7"].contains(version)))
+        }
         let engine = Engine()
         precondition(engine.file!.path == root.appending(path: "custom/koe/config.toml").path)
         engine.set(0, 3.5)

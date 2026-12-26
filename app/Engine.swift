@@ -1,18 +1,15 @@
 import AppKit
-import AVFoundation
 import Observation
 import Darwin
 
-// The CLI owns the audio session and the exclusive lock. The GUI only maps
-// the two atomic settings after the CLI has released its startup lock.
+// The CLI updates the HAL property and holds the exclusive lock. The GUI only maps
+// the settings and connection status after the CLI has released its startup lock.
 @MainActor @Observable
 final class Engine {
     private(set) var pitch: Float = 0
     private(set) var formant: Float = 0
     var issue: String?
     var needsDriver = false
-    var needsMicrophone = false
-    private var requesting = false
     var connected = false
     private var process: Process?
     private var mapping: UnsafeMutableRawPointer?
@@ -21,7 +18,7 @@ final class Engine {
     static let driver = "/Library/Audio/Plug-Ins/HAL/Koe.driver"
 
     init() {
-        // Show saved values even when the driver or microphone is unavailable.
+        // Show saved values even when the driver is unavailable.
         // Attaching to a running CLI takes precedence without writing to it.
         var settings = KoeValues()
         if koe_config_read(&settings) == 0 {
@@ -61,23 +58,19 @@ final class Engine {
         } else { pending.insert(index) }
     }
 
+    static func hasCurrentDriver(at path: String) -> Bool {
+        let contents = URL(fileURLWithPath: path).appending(path: "Contents")
+        guard FileManager.default.isExecutableFile(atPath: contents.appending(path: "MacOS/Koe").path),
+              let data = try? Data(contentsOf: contents.appending(path: "Info.plist")),
+              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let version = info["CFBundleVersion"] as? String else { return false }
+        return (Int(version) ?? 0) >= 6
+    }
+
     func start() {
-        guard process == nil, !connected else { return }
-        needsDriver = !FileManager.default.fileExists(atPath: Self.driver + "/Contents/MacOS/Koe")
-        guard !needsDriver, !requesting else { return }
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            requesting = true
-            AVCaptureDevice.requestAccess(for: .audio) { granted in
-                Task { @MainActor in
-                    self.requesting = false
-                    self.needsMicrophone = !granted
-                    if granted { self.start() }
-                }
-            }
-            return
-        }
-        needsMicrophone = AVCaptureDevice.authorizationStatus(for: .audio) != .authorized
-        if attach() || needsMicrophone { return }
+        guard process == nil, mapping == nil else { return }
+        needsDriver = !Self.hasCurrentDriver(at: Self.driver)
+        guard !needsDriver, !attach() else { return }
         let task = Process()
         task.executableURL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/koe")
         let errors = Pipe()
@@ -110,15 +103,14 @@ final class Engine {
         let state = open(dir.appending(path: "state").path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
         guard state >= 0 else { return false }
         var info = stat()
-        guard fstat(state, &info) == 0, info.st_size == 16,
+        guard fstat(state, &info) == 0, info.st_size == 24,
               flock(state, LOCK_SH | LOCK_NB) == -1, errno == EWOULDBLOCK,
-              let ptr = mmap(nil, 16, PROT_READ | PROT_WRITE, MAP_SHARED, state, 0), ptr != MAP_FAILED else {
+              let ptr = mmap(nil, 24, PROT_READ | PROT_WRITE, MAP_SHARED, state, 0), ptr != MAP_FAILED else {
             close(state)
             return false
         }
         fd = state
         mapping = ptr
-        connected = true
         if pending.contains(0) { set(0, pitch) }
         if pending.contains(1) { set(1, formant) }
         pending.removeAll()
@@ -127,10 +119,7 @@ final class Engine {
     }
 
     func sync() {
-        if needsMicrophone && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
-            needsMicrophone = false
-            start()
-        }
+        guard !needsDriver else { return }
         guard let mapping else {
             _ = attach()
             return
@@ -141,6 +130,7 @@ final class Engine {
             return
         }
         let base = UInt64(UInt(bitPattern: mapping))
+        connected = koe_load(base + 16) != 0
         let p = Float(bitPattern: UInt32(truncatingIfNeeded: koe_load(base)))
         let f = Float(bitPattern: UInt32(truncatingIfNeeded: koe_load(base + 8)))
         if pitch != p { pitch = p }
@@ -148,7 +138,7 @@ final class Engine {
     }
 
     private func disconnect() {
-        if let mapping { munmap(mapping, 16); close(fd) }
+        if let mapping { munmap(mapping, 24); close(fd) }
         mapping = nil
         connected = false
     }
@@ -166,13 +156,14 @@ final class Engine {
         // before making it visible to Core Audio. macOS handles authorization.
         let script = """
         set src to quoted form of "\(quoted)"
-        do shell script ("set -eu; cd /Library/Audio/Plug-Ins/HAL; test ! -e Koe.driver; tmp=$(/usr/bin/mktemp -d .koe.XXXXXX); trap '/bin/rm -rf $tmp' EXIT; /usr/bin/ditto " & src & " $tmp/Koe.driver; /usr/sbin/chown -Rh root:wheel $tmp/Koe.driver; /bin/chmod -R go-w $tmp/Koe.driver; /usr/bin/codesign --verify --strict -R='anchor apple generic and identifier \\\"dev.amas.koe.driver\\\" and certificate leaf[subject.OU] = \\\"P5X9736J6B\\\"' $tmp/Koe.driver; /bin/mv $tmp/Koe.driver .; /usr/bin/killall coreaudiod") with administrator privileges
+        do shell script ("set -eu; cd /Library/Audio/Plug-Ins/HAL; test ! -L Koe.driver; tmp=$(/usr/bin/mktemp -d .koe.XXXXXX); trap '/bin/rm -rf $tmp' EXIT; /usr/bin/ditto " & src & " $tmp/Koe.driver; /usr/sbin/chown -Rh root:wheel $tmp/Koe.driver; /bin/chmod -R go-w $tmp/Koe.driver; /usr/bin/codesign --verify --strict -R='anchor apple generic and identifier \\\"dev.amas.koe.driver\\\" and certificate leaf[subject.OU] = \\\"P5X9736J6B\\\"' $tmp/Koe.driver; if test -e Koe.driver; then /bin/mv Koe.driver $tmp/previous; fi; /bin/mv $tmp/Koe.driver . || { /bin/mv $tmp/previous Koe.driver; exit 1; }; /usr/bin/killall coreaudiod") with administrator privileges
         """
         var error: NSDictionary?
         guard NSAppleScript(source: script)?.executeAndReturnError(&error) != nil, error == nil else {
             issue = "Installation cancelled or unsuccessful. Reopen Koe to try again."
             return
         }
+        issue = nil
         needsDriver = false
         Task { try? await Task.sleep(for: .seconds(2)); start() }
     }

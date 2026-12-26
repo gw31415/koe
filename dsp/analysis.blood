@@ -51,6 +51,7 @@ pub struct Analysis {
     priv y1: f32
     priv jump: f32
     priv weak: u64
+    priv reanchor: bool
 }
 
 pub fn Analysis.new(rate: f64, look: u64) -> Analysis {
@@ -84,6 +85,7 @@ pub fn Analysis.new(rate: f64, look: u64) -> Analysis {
         y1: 0.0,
         jump: 0.0,
         weak: 0,
+        reanchor: false,
     }
 }
 
@@ -133,12 +135,14 @@ priv fn Analysis.estimate(mut a: Analysis, i: u64) {
     let level = energy(a.hp, i + 1 - window, window, MASK) / window.to_f32()
     if level < 4.0e-6 {
         a.voiced = false
+        a.reanchor = false
         return
     }
     // 推定の時刻が間引きの境界と合わないときも、書き終えた値までを使う。
     let lag = a.coarse(a.next / a.stride - 1)
     // 粗い探索だけが一瞬外れてもマークの鎖を切らない。無音は上の音量判定で即座に落とす。
     let (period, r) = if lag == 0 { (0.0f32, 0.0f32) } else { a.refine(i, a.stride * lag) }
+    if a.voiced && r < 0.75 { a.reanchor = true }
     let threshold: f32 = if a.voiced { VOICE_OFF } else { VOICE_ON }
     if period == 0.0 || r < threshold {
         // 低い声は 1 回だけ相関が落ちることがあり、そこで切ると鎖が作り直しになる。
@@ -164,6 +168,13 @@ priv fn Analysis.estimate(mut a: Analysis, i: u64) {
         a.jump = 0.0
     } else {
         a.jump = period
+        a.reanchor = true
+    }
+    // 雑音でずれたマークは周期が戻っても前の波形を追う限りずれ続ける。
+    // 直近の 2 周期が再びよく似たら、一度だけ立ち上がりを取り直す。
+    if a.reanchor && r >= 0.9 && a.jump == 0.0 {
+        a.chain_start = a.mark_count
+        a.reanchor = false
     }
 }
 
@@ -198,7 +209,12 @@ priv fn Analysis.coarse(mut a: Analysis, k: u64) -> u64 {
                 near = lag
             }
         }
-        if near != 0 && a.score[near] > a.score[pick] - 0.08 { pick = near }
+        // 雑音の後に倍周期へ固定されないよう、短い周期でもほぼ一致すれば
+        // 前回値の優先を外す。周期の変更には estimate で 2 回の一致が必要。
+        let multiple = (near + pick / 2) / pick
+        let harmonic = (multiple == 2 || multiple == 3) && (near.to_f32() - (multiple * pick).to_f32()).abs() <= 2.0
+        let shorter = harmonic && a.score[pick] >= 0.95 && a.score[pick] >= a.score[near] - 0.03
+        if near != 0 && !shorter && a.score[near] > a.score[pick] - 0.08 { pick = near }
     }
     pick
 }

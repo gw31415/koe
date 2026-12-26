@@ -11,7 +11,7 @@ const M_BYTES: u64 = M_STATS + M_SLOTS * 8
 const USAGE: str = """
     Usage
       koe-measure list          Show devices and reported latency
-      koe-measure internal      Measure internal latency for 12 seconds
+      Run Koe with pitch and formant at 0 before measuring.
       koe-measure mark          Write timing markers until Ctrl-C
       koe-measure read <frames> Measure marker latency while mark runs
     """
@@ -57,7 +57,8 @@ pub fn koe_measure_read(_device: u32, now: u64, input: u64, input_time: u64, _ou
                     let t = koe.rdf64(input_time).to_u64()
                     let same = true
                     for i in 0..frames {
-                        if koe.rd32(data + i * channels * 4) != marker(t.wrapping_add(i)) { same = false }
+                        let expected = std.f32.from_bits(marker(t.wrapping_add(i).wrapping_sub(dsp.DELAY)))
+                        if (koe.rdf32(data + i * channels * 4) - expected).abs() > 0.00001 { same = false }
                     }
                     if same && frames > 0 {
                         let age = (koe.rd64(now + 8).to_f64() - koe.rd64(input_time + 8).to_f64()) / koe.ticks_per_second()
@@ -106,16 +107,10 @@ priv fn list() needs { koe.Audio, std.sys.Stdio } {
         let (lo, hi) = koe.Audio.buffer_range(d.id)
         let mark = if d.id == default_input { " [default input]" } else { "" }
         say("${d.id} ${d.name} uid=${d.uid} transport=${fourcc(d.transport)} in=${d.inputs} out=${d.outputs} rate=${koe.Audio.sample_rate(d.id).to_u64()} buffer=${koe.Audio.buffer_frames(d.id)}($lo..$hi)$mark")
+        if d.inputs > 0 { report("Input", d, true) }
+        if d.outputs > 0 { report("Output", d, false) }
     }
-    if koe.pick_input(devices, default_input) is .Some(i) {
-        say("Selected microphone: ${devices[i].name}")
-        report("Input", devices[i], true)
-    } else {
-        say("Selected microphone: none")
-    }
-    if koe.find_koe(devices) is .Some(k) {
-        report("Output", devices[k], false)
-    } else {
+    if koe.find_koe(devices) is .None {
         say("Koe: none")
     }
 }
@@ -126,59 +121,6 @@ priv fn fourcc(v: u32) -> str {
         out.push((v >> shift).to_u8())
     }
     std.text.from_utf8_lossy(out)
-}
-
-priv fn internal() -> u8 needs { std.Unsafe, koe.Libc, koe.Heap, koe.Atom, koe.Boot, koe.Audio, std.sys.Stdio } {
-    let attach = try {
-        koe.attach(koe.state_dir(), koe.Args {})?
-    } catch {
-        koe.ControlFailed { line } => {
-            say(line)
-            return 1
-        }
-    }
-    if !attach.runner {
-        say("Stop Koe before measuring.")
-        return 1
-    }
-    let link = koe.Libc.calloc(1, koe.LINK_BYTES)
-    let engine = koe.Libc.calloc(1, std.mem.size_of<koe.Engine>())
-    let sup = koe.Supervisor.new(link, engine, attach.control, koe.ticks_per_second(), koe.Libc.calloc(1, 8))
-    sup.watch()
-    let state = sup.tick()
-    if !sup.running {
-        say(if state == .NoKoe { "Koe driver missing." } else { "No microphone available." })
-        return 1
-    }
-    for _ in 0..20 {
-        let _ = koe.Libc.usleep(100000)
-        let _ = sup.tick()
-    }
-    let start = koe.Atom.load(link + koe.L_STAT_COUNT)
-    for _ in 0..100 {
-        let _ = koe.Libc.usleep(100000)
-        let _ = sup.tick()
-    }
-    let l = koe.latency(link, koe.Atom.load(link + koe.L_STAT_COUNT) - start)
-    if l.count == 0 {
-        say("No microphone signal.")
-    } else {
-        let devices = koe.Audio.devices()
-        // dsp の遅れは時間で決まっていて、マイクの標本化周波数が違っても変わらない。
-        let conversion = dsp.scaled(dsp.DELAY, sup.rate.to_f64() / 48000.0).to_f64() * 1000.0 / sup.rate.to_f64()
-        let mic = koe.Atom.load(link + koe.L_MIC_FRAMES).to_f64() / sup.rate.to_f64() * 1000.0
-        let out = koe.Atom.load(link + koe.L_OUT_FRAMES).to_f64() / 48.0
-        say("Input: ${sup.name}(${sup.rate}Hz)")
-        say("Internal latency (10 s, ${l.count} blocks): median ${koe.ms(l.median_ms)}ms / 95% ${koe.ms(l.p95_ms)}ms / max ${koe.ms(l.max_ms)}ms")
-        say("Median breakdown: DSP ${koe.ms(conversion)}ms, input buffer ${koe.ms(mic)}ms, output buffer ${koe.ms(out)}ms, margin including safety offset ${koe.ms(std.f64.max(l.median_ms - conversion - mic - out, 0.0))}ms")
-        say("Underruns: ${koe.Atom.load(link + koe.L_UNDERRUNS)} blocks, mutes: ${koe.Atom.load(link + koe.L_MUTES)}, overloads: ${koe.Atom.load(link + koe.L_OVERLOADS)}")
-        for d in devices {
-            if d.id == sup.run.mic { report("Input", d, true) }
-            if d.id == sup.run.out { report("Output", d, false) }
-        }
-    }
-    sup.stop()
-    0
 }
 
 /// `frames` が 0 なら書き手。
@@ -241,7 +183,7 @@ priv fn loopback(frames: u32) -> u8 needs { std.Unsafe, koe.Libc, koe.Atom, koe.
             say("No markers detected. Start mark first. Unmarked blocks: ${koe.Atom.load(state + M_BAD)}")
         } else {
             say("$frames frames: delivery latency, median ${koe.ms(us[n / 2].to_f64() / 1000.0)}ms / 95% ${koe.ms(us[(n * 95) / 100].to_f64() / 1000.0)}ms / max ${koe.ms(us[n - 1].to_f64() / 1000.0)}ms(${n} blocks, unmarked: ${koe.Atom.load(state + M_BAD)})")
-            say("Add internal latency for total delivery time.")
+            say("Add ${samples_ms(dsp.DELAY, 48000.0)} ms for the driver DSP.")
         }
     }
     0
@@ -250,14 +192,12 @@ priv fn loopback(frames: u32) -> u8 needs { std.Unsafe, koe.Libc, koe.Atom, koe.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Signals } {
     let a = std.os.args()
     provide { std.Unsafe } {
-        provide { koe.Libc, koe.Heap, koe.Atom, koe.Ca, koe.Procs, Procs, koe.Boot } {
+        provide { koe.Libc, koe.Heap, koe.Atom, koe.Ca, Procs } {
             koe.use_own_notification_thread()
             provide { koe.Audio.CoreAudio } {
                 if a.len() == 1 && a[0] == "list" {
                     list()
                     0
-                } else if a.len() == 1 && a[0] == "internal" {
-                    internal()
                 } else if a.len() == 1 && a[0] == "mark" {
                     loopback(0)
                 } else if a.len() == 2 && a[0] == "read" {

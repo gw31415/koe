@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <signal.h>
+#include <math.h>
 #include <mach/mach_time.h>
 #include <malloc/malloc.h>
 #include <pthread.h>
@@ -54,7 +55,7 @@ static AudioObjectPropertyAddress addr(AudioObjectPropertySelector sel, AudioObj
 }
 
 // ---- 宣言している属性 ----
-typedef enum { RAW, U32, F64, IDS, STR, ASBD, RANGED, RANGE, LAYOUT } Kind;
+typedef enum { CUSTOM, RAW, U32, F64, IDS, STR, ASBD, RANGED, RANGE, LAYOUT } Kind;
 typedef struct {
     AudioObjectID obj; AudioObjectPropertySelector sel; Kind kind;
     int size[3];       // global, input, output のバイト数
@@ -95,7 +96,8 @@ static const Prop props[] = {
     P_U32(DEV, kAudioDevicePropertyDeviceIsRunning, 0),
     { DEV, kAudioDevicePropertyDeviceCanBeDefaultDevice, U32, SAME(4), { 0, 1, 0 }, 0, NULL },
     P_U32(DEV, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, 0),
-    P_U32(DEV, kAudioDevicePropertyLatency, 0),
+    { DEV, kAudioDevicePropertyLatency, U32, SAME(4), { 0, 88, 0 }, 0, NULL },
+    { DEV, kAudioObjectPropertyCustomPropertyInfoList, CUSTOM, SAME(24), SAME(0), 0, NULL },
     P_U32(DEV, kAudioDevicePropertySafetyOffset, 0),
     { DEV, kAudioObjectPropertyControlList, IDS, SAME(0), SAME(0), 0, NULL },
     { DEV, kAudioDevicePropertyNominalSampleRate, F64, SAME(8), SAME(0), 1, NULL },
@@ -153,6 +155,12 @@ static void check_value(const Prop *p, int sc, const void *d) {
     case LAYOUT: { const AudioChannelLayout *l = d;
         CHECK(l->mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelDescriptions && l->mChannelBitmap == 0 &&
               l->mNumberChannelDescriptions == 1 && l->mChannelDescriptions[0].mChannelLabel == kAudioChannelLabel_Mono, "layout"); break; }
+    case CUSTOM:
+        CHECK(u[0] == 'kmix' && u[1] == kAudioServerPlugInCustomPropertyDataTypeCFPropertyList &&
+              u[2] == kAudioServerPlugInCustomPropertyDataTypeNone, "mix property descriptor");
+        CHECK(u[3] == 'dmon' && u[4] == kAudioServerPlugInCustomPropertyDataTypeCFPropertyList &&
+              u[5] == kAudioServerPlugInCustomPropertyDataTypeNone, "monitor descriptor");
+        break;
     case RAW: CHECK(u[0] == 1 && u[1] == 1, "stereo pair"); break;
     case STR: {
         CFStringRef s = *(const CFStringRef *)d;
@@ -176,6 +184,7 @@ static const Prop *find_prop(AudioObjectID o, AudioObjectPropertySelector s) {
 // 配列の属性の 1 要素の大きさ。値が 1 つの属性は 0。
 static UInt32 element_size(const Prop *p) {
     switch (p->kind) {
+    case CUSTOM: return sizeof(AudioServerPlugInCustomPropertyInfo);
     case IDS: return sizeof(AudioObjectID);
     case RANGE: return sizeof(AudioValueRange);
     case RANGED: return sizeof(AudioStreamRangedDescription);
@@ -384,10 +393,77 @@ static OSStatus io(UInt32 op, long long time, UInt32 frames, void *buf) {
 #define WRITE kAudioServerPlugInIOOperationWriteMix
 #define READ kAudioServerPlugInIOOperationReadInput
 
-// 時刻だけで決まる中身。NaN や非正規化数を含む任意のビット列。0 は作らない。
+static OSStatus mix(float pitch, float formant, int enabled) {
+    float pair[] = { pitch, formant };
+    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)pair, enabled ? sizeof pair : 0);
+    OSStatus e = set(DEV, 'kmix', &data, sizeof data);
+    CFRelease(data);
+    return e;
+}
+
+static void test_conversion(void) {
+    CHECK(D->StartIO(drv, DEV, 1) == 0, "start");
+    float w[256], r[256], second[256];
+    for (int i = 0; i < 256; i++) w[i] = 0.25;
+    io(WRITE, 0, 256, w);
+    io(READ, 0, 256, r);
+    CHECK(!memcmp(r, (float[256]){0}, sizeof r), "no dry signal without controller");
+    CHECK(mix(4, 2, 1) == 0, "enable");
+    CHECK(mix(NAN, 0, 1) != 0 && mix(0, 13, 1) != 0, "reject bad controls");
+    CFStringRef wrong = CFSTR("invalid");
+    CHECK(set(DEV, 'kmix', &wrong, sizeof wrong) != 0, "reject wrong type");
+    AudioObjectPropertyAddress a = addr('kmix', kAudioObjectPropertyScopeGlobal);
+    CFDataRef data = NULL;
+    UInt32 used;
+    CHECK(D->GetPropertyData(drv, DEV, 0, &a, 0, NULL, sizeof data, &used, &data) == 0 &&
+        data && CFDataGetLength(data) == 8 && !memcmp(CFDataGetBytePtr(data), (float[]){4, 2}, 8), "mix readback");
+    if (data) CFRelease(data);
+    // Move a 200 Hz voiced signal up an octave during a continuous session.
+    double dry = 0, shifted = 0, dry_cos = 0, shifted_cos = 0;
+    for (int t = 0; t < 256 * 220; t += 256) {
+        if (t == 256 * 20) CHECK(mix(12, 0, 1) == 0, "live update");
+        for (int i = 0; i < 256; i++) w[i] = 0.4 * sin(2 * M_PI * (t + i) / 240);
+        io(WRITE, t + 256, 256, w);
+        io(READ, t + 256, 256, r);
+        io(READ, t + 256, 256, second);
+        CHECK(!memcmp(r, second, sizeof r), "two readers, one render");
+        for (int i = 0; i < 256; i++) if (t + i >= 256 * 220 - 48000) {
+            double phase = 2 * M_PI * (t + i) / 240;
+            dry += r[i] * sin(phase);
+            shifted += r[i] * sin(phase * 2);
+            dry_cos += r[i] * cos(phase);
+            shifted_cos += r[i] * cos(phase * 2);
+        }
+    }
+    dry = hypot(dry, dry_cos) / 24000;
+    shifted = hypot(shifted, shifted_cos) / 24000;
+    printf("  200 Hz -> 400 Hz: amplitudes %.5f / %.5f\n", dry, shifted);
+    CHECK(shifted > 0.02 && shifted > dry * 4, "pitch shift without dry mix");
+    CHECK(mix(0, 0, 0) == 0, "disable");
+    io(READ, 256 * 220, 256, r);
+    CHECK(!memcmp(r, (float[256]){0}, sizeof r), "mute even previously buffered samples");
+    CHECK(mix(0, 0, 1) == 0, "re-enable");
+    memset(w, 0, sizeof w);
+    io(WRITE, 1000000, 256, w);
+    io(READ, 1000000, 256, r);
+    CHECK(!memcmp(r, (float[256]){0}, sizeof r), "no DSP history across a gap");
+    CHECK(D->StopIO(drv, DEV, 1) == 0, "stop");
+}
+
+// At neutral settings the DSP adds 88 samples. Use real, bounded samples.
 static UInt32 pattern(long long t) {
-    UInt64 x = (UInt64)t * 0x9E3779B97F4A7C15ull;
-    return (UInt32)(x >> 32) | 1u;
+    return 0x3E000000 | ((UInt64)t * 0x9E3779B97F4A7C15ull >> 41);
+}
+static int matches(const UInt32 *r, long long t, UInt32 n, long long start) {
+    for (UInt32 i = 0; i < n; i++) {
+        long long source = t + i - 88;
+        UInt32 bits = source < start ? 0 : pattern(source);
+        float expected, actual;
+        memcpy(&expected, &bits, 4);
+        memcpy(&actual, r + i, 4);
+        if (!(fabsf(expected - actual) < 1e-5f)) return 0;
+    }
+    return 1;
 }
 static void fill(UInt32 *b, long long t, UInt32 n) { for (UInt32 i = 0; i < n; i++) b[i] = pattern(t + i); }
 static int all_zero(const UInt32 *b, UInt32 n) { for (UInt32 i = 0; i < n; i++) if (b[i]) return 0; return 1; }
@@ -409,11 +485,13 @@ static void test_loopback(UInt32 frames) {
     long long t = RING - 7;
     int crossed = 0, mismatched = 0;
     for (int i = 0; i < 10000; i++, t += frames) {
+        // Refresh the five-second controller lease even on a busy test host.
+        if (i % 64 == 0) mix(0, 0, 1);
         fill(w, t, frames);
         if ((t / RING) != ((t + frames - 1) / RING)) crossed++;
         CHECK(io(WRITE, t, frames, w) == 0, "write");
         CHECK(io(READ, t, frames, r) == 0, "read");
-        if (memcmp(w, r, frames * 4)) mismatched++;
+        if (!matches(r, t, frames, RING - 7)) mismatched++;
     }
     CHECK(mismatched == 0, "%d mismatched blocks", mismatched);
     CHECK(crossed > 0, "never crossed the ring boundary");
@@ -423,7 +501,7 @@ static void test_loopback(UInt32 frames) {
     // 半分だけ書かれた所を読む。
     CHECK(io(READ, t - frames / 2, frames, r) == 0, "read");
     fill(w, t - frames / 2, frames / 2);
-    CHECK(!memcmp(w, r, frames / 2 * 4) && all_zero(r + frames / 2, frames - frames / 2), "partially written block");
+    CHECK(matches(r, t - frames / 2, frames / 2, RING - 7) && all_zero(r + frames / 2, frames - frames / 2), "partially written block");
     // ちょうど 1 周前、数周前。
     long long last = t - frames;
     expect_zero(last + RING, frames, "one lap later");
@@ -433,7 +511,7 @@ static void test_loopback(UInt32 frames) {
     expect_zero(-(long long)frames, frames, "negative time");
     fill(w, 0, frames);
     CHECK(io(WRITE, -5, frames, w) == 0, "write across zero");
-    CHECK(io(READ, -5, frames, r) == 0 && all_zero(r, 5) && !memcmp(r + 5, w + 5, (frames - 5) * 4), "negative head is silent");
+    CHECK(io(READ, -5, frames, r) == 0 && all_zero(r, 5) && matches(r + 5, 5, frames - 5, 0), "negative head is silent");
     CHECK(D->StopIO(drv, DEV, 1) == 0, "stop");
     // 再開すると時刻は 0 からになるので、前回の音が残っていてはいけない。
     CHECK(D->StartIO(drv, DEV, 1) == 0, "restart");
@@ -448,15 +526,59 @@ static void test_offset_loopback(void) {
     UInt32 w[512], r[512];
     int bad = 0;
     for (long long c = 0; c < 10000; c++) {
+        if (c % 64 == 0) mix(0, 0, 1);
         long long now = c * 32;
         fill(w, now + 96, 32);
         io(WRITE, now + 96, 32, w);
         io(READ, now - 32, 32, r);
         if (now - 32 < 96) { if (!all_zero(r, 32)) bad++; }
-        else { fill(w, now - 32, 32); if (memcmp(w, r, 128)) bad++; }
+        else if (!matches(r, now - 32, 32, 96)) bad++;
     }
     CHECK(bad == 0, "offset loopback: %d bad blocks", bad);
     CHECK(D->StopIO(drv, DEV, 1) == 0, "stop");
+}
+
+static void test_monitor(void) {
+    AudioServerPlugInClientInfo c = { 11, getpid(), 1, CFSTR("reader") };
+    AudioServerPlugInClientInfo other = { 12, getpid()+1, 1, CFSTR("other") };
+    CHECK(!D->AddDeviceClient(drv, DEV, &c) && !D->AddDeviceClient(drv, DEV, &other), "add");
+    CHECK(!D->StartIO(drv, DEV, 11) && !mix(0, 0, 1), "start monitor");
+    AudioObjectPropertyAddress a = addr('dmon', kAudioObjectPropertyScopeGlobal);
+    UInt8 packet[16] = { 'D','M','0','2',1 };
+    CFDataRef data = CFDataCreate(NULL, packet, sizeof packet);
+    CHECK(D->SetPropertyData(drv, DEV, 0, &a, 0, NULL, 8, &data) != 0, "reject unknown pid");
+    CHECK(!D->SetPropertyData(drv, DEV, getpid(), &a, 0, NULL, 8, &data), "request monitor");
+    CFRelease(data);
+    UInt32 w[15], r[15], normal[15] = {0};
+    for (int t = RING-110; t < RING+200; t+=15) {
+        fill(w, t, 15);
+        CHECK(!io(WRITE,t,15,w), "write postmix");
+        CHECK(!io(READ,t-15,15,r) && !memcmp(r,w,sizeof r), "direct postmix");
+        CHECK(!D->StartIO(drv,DEV,12), "normal client joins");
+        CHECK(!io(READ,t-15,15,r) && !memcmp(w,r,sizeof r), "call and monitor share the early block");
+        // HAL asks for t-15. Neutral conversion contributes 88 samples, so
+        // the simultaneous reader must hear (t-15)-73, including at wrap.
+        CHECK(matches(r,t,15,RING-110), "73 samples with concurrent call");
+        CHECK(!D->StopIO(drv,DEV,12), "normal client leaves");
+        memcpy(normal,w,sizeof w);
+    }
+    UInt32 size = 0;
+    CHECK(!D->GetPropertyData(drv,DEV,getpid(),&a,0,NULL,8,&size,&data) && size==8, "status");
+    CHECK(CFDataGetLength(data)==16 && CFDataGetBytePtr(data)[8]==15 && CFDataGetBytePtr(data)[12]==42, "monitor counters");
+    CFRelease(data);
+    CHECK(!io(READ,RING+190,15,r) && !memcmp(normal,r,sizeof r), "missing next block");
+    CHECK(!D->StartIO(drv,DEV,12) && !D->StopIO(drv,DEV,11), "call outlives monitor");
+    fill(w, RING+205, 15);
+    CHECK(!io(WRITE,RING+205,15,w) && !io(READ,RING+190,15,r) &&
+          !memcmp(normal,r,sizeof r), "last monitor stopped, ordinary timing");
+    CHECK(matches(r,RING+190,15,RING-110), "88 samples without monitor");
+    CHECK(!D->StopIO(drv,DEV,12) && !D->RemoveDeviceClient(drv,DEV,&c) &&
+          !D->RemoveDeviceClient(drv,DEV,&other), "remove");
+    CHECK(!D->AddDeviceClient(drv,DEV,&c), "reuse");
+    CHECK(!D->GetPropertyData(drv,DEV,getpid(),&a,0,NULL,8,&size,&data) && !CFDataGetBytePtr(data)[4], "no inherited request");
+    CFRelease(data);
+    CHECK(!D->RemoveDeviceClient(drv,DEV,&c), "remove reused client");
+    CHECK(!mix(0,0,0), "end monitor controller session");
 }
 
 static void test_will_do(void) {
@@ -499,6 +621,7 @@ static void *alloc_thread(void *arg) {
     counted_thread = NULL; alloc_first = allocations;
     allocations = 0; counted_thread = pthread_self();
     for (int i = 0; i < 10000; i++) {
+        info.mInputTime.mSampleTime = info.mOutputTime.mSampleTime = 32 + i * 512.0;
         D->GetZeroTimeStamp(drv, DEV, 1, &s, &h, &seed);
         D->BeginIOOperation(drv, DEV, 1, WRITE, 32, &info);
         D->DoIOOperation(drv, DEV, SOUT, 1, WRITE, 512, &info, buf, NULL);
@@ -515,6 +638,7 @@ static void *alloc_thread(void *arg) {
 
 static void test_allocations(void) {
     CHECK(D->StartIO(drv, DEV, 1) == 0, "start");
+    mix(4, 2, 1);
     malloc_logger = count_alloc;
     pthread_t th;
     pthread_create(&th, NULL, alloc_thread, NULL);
@@ -531,7 +655,8 @@ static void test_allocations(void) {
 static int cmp_u64(const void *a, const void *b) { UInt64 x = *(const UInt64 *)a, y = *(const UInt64 *)b; return x < y ? -1 : x > y; }
 
 static void bench(UInt32 op, const char *name) {
-    enum { N = 100000, BATCH = 1000 };
+    mix(4, 2, 1);
+    enum { N = 10000, BATCH = 1000 };
     static UInt64 one[N];
     UInt32 buf[512]; fill(buf, 0, 512);
     AudioServerPlugInIOCycleInfo info = { 0 };
@@ -640,6 +765,7 @@ static void *churn_thread(void *arg) {
 }
 
 static void test_concurrent(void) {
+    mix(0, 0, 1);
     CHECK(D->StartIO(drv, DEV, 1) == 0, "start");
     pthread_t th[4];
     stop_threads = 0;
@@ -655,7 +781,8 @@ static void test_concurrent(void) {
         UInt32 n = blocks & 1 ? 512 : 32;
         fill(w, t, n);
         io(WRITE, t, n, w); io(READ, t, n, r);
-        if (memcmp(w, r, n * 4)) bad++;
+        if (!matches(r, t, n, 0)) bad++;
+        if (blocks % 1024 == 0) mix(0, 0, 1);
         t += n; blocks++;
     }
     stop_threads = 1;
@@ -728,7 +855,9 @@ int main(int argc, char **argv) {
     else {
         printf("properties (%zu declared, 3 scopes each)\n", NPROPS); test_each_property(); test_unknown(); test_set();
         printf("clock\n"); test_clock();
-        printf("io\n"); test_will_do(); test_loopback(32); test_loopback(512); test_offset_loopback(); test_allocations();
+        printf("io\n"); test_will_do(); test_monitor(); test_conversion(); mix(0, 0, 1);
+        test_loopback(15); test_loopback(32); test_loopback(512);
+        test_offset_loopback(); test_allocations();
         printf("timing\n");
         CHECK(D->StartIO(drv, DEV, 1) == 0, "start"); bench(WRITE, "WriteMix"); bench(READ, "ReadInput"); CHECK(D->StopIO(drv, DEV, 1) == 0, "stop");
         printf("strings\n"); test_string_leaks();

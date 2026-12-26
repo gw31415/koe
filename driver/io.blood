@@ -6,28 +6,31 @@ fn ticks_per_frame() -> f64 needs { Sys } {
     1000000000.0 * info.denom.to_f64() / info.numer.to_f64() / SAMPLE_RATE
 }
 
-pub fn start_io(state: u64, device: u32) -> i32 needs { std.Unsafe, Sys } {
+pub fn start_io(state: u64, device: u32, client: u32) -> i32 needs { std.Unsafe, Sys } {
     if device != OBJ_DEVICE { return ERR_BAD_OBJECT }
     Sys.lock(state + AT_LOCK)
     let running: u32 = rd32(state + AT_RUNNING)
     if running == 0u32 {
         // 時刻が 0 から数え直しになるので、前回の音が同じ位置に見えないよう消す。
         let _ = Sys.memset(state + AT_RING, 0i32, RING_FRAMES * 8u64)
+        wr64(state + AT_NEXT, 0xFFFF_FFFF_FFFF_FFFF)
         wrf64(state + AT_TICKS_PER_FRAME, ticks_per_frame())
         wr64(state + AT_ANCHOR, Sys.now())
     }
+    Sys.monitor_running(state + AT_MONITOR, client, 1, running + 1u32)
     wr32(state + AT_RUNNING, running + 1u32)
     Sys.unlock(state + AT_LOCK)
     OK
 }
 
-pub fn stop_io(state: u64, device: u32) -> i32 needs { std.Unsafe, Sys } {
+pub fn stop_io(state: u64, device: u32, client: u32) -> i32 needs { std.Unsafe, Sys } {
     if device != OBJ_DEVICE { return ERR_BAD_OBJECT }
     Sys.lock(state + AT_LOCK)
     let running: u32 = rd32(state + AT_RUNNING)
     let code: i32 = if running == 0u32 {
         ERR_ILLEGAL
     } else {
+        Sys.monitor_running(state + AT_MONITOR, client, 0, running - 1u32)
         wr32(state + AT_RUNNING, running - 1u32)
         OK
     }
@@ -73,13 +76,86 @@ fn transfer(state: u64, write: bool, first: i64, frames: u32, buffer: u64) needs
 }
 
 /// `cycle` は AudioServerPlugInIOCycleInfo。mInputTime は 80、mOutputTime は 144 バイト目。
-pub fn do_io(state: u64, device: u32, operation: u32, frames: u32, cycle: u64, buffer: u64) -> i32 needs { std.Unsafe } {
+pub fn do_io(state: u64, device: u32, operation: u32, frames: u32, cycle: u64, buffer: u64) -> i32 needs { std.Unsafe, Sys, ProcessorFns } {
     if device != OBJ_DEVICE { return ERR_BAD_OBJECT }
     if cycle == 0u64 || buffer == 0u64 { return ERR_ILLEGAL }
     if operation == OP_WRITE_MIX {
-        transfer(state, true, rdf64(cycle + 144u64).to_i64(), frames, buffer)
+        write_mix(state, rdf64(cycle + 144u64).to_i64(), frames, buffer)
     } else if operation == OP_READ_INPUT {
-        transfer(state, false, rdf64(cycle + 80u64).to_i64(), frames, buffer)
+        if Sys.current(state + AT_CONTROL) == OFF {
+            let _ = Sys.memset(buffer, 0, frames.to_u64() * 4)
+            return OK
+        }
+        let first = rdf64(cycle + 80u64).to_i64()
+        let advance = Sys.advance(state + AT_MONITOR, first, rd64(state + AT_NEXT), frames)
+        transfer(state, false, first + advance.to_i64(), frames, buffer)
     }
     OK
+}
+
+const OFF: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@repr(C)
+pub struct Processor {
+    pub changer: dsp.Changer
+    pub mix: u64
+    pub scratch: [f32; 256]
+}
+
+// 大きな Changer は初期化時だけ作る。時刻が飛んだときは初期状態を複写する。
+@c_fn("koe_prepare")
+fn prepare(mut p: Processor) {
+    p = Processor { changer: dsp.Changer.new(48000), mix: OFF, scratch: [0.0; 256] }
+}
+
+pub extern service ProcessorFns {
+    @indirect fn init(fp: u64, processor: u64);
+    @c_symbol("koe_prepare")
+    fn init_fn() -> std.ffi.CFn<fn(mut Processor) -> ()>;
+    @indirect fn render(fp: u64, processor: u64, mix: u64, buffer: u64, frames: u64);
+    @c_symbol("koe_render")
+    fn render_fn() -> std.ffi.CFn<fn(mut Processor, u64, u64, u64) -> ()>;
+}
+
+@c_fn("koe_render")
+fn render(mut p: Processor, mix: u64, buffer: u64, frames: u64) {
+    provide { std.Unsafe } {
+        if p.mix != mix {
+            p.changer.set(std.f32.from_bits(mix.to_u32()), std.f32.from_bits((mix >> 32).to_u32()))
+            p.mix = mix
+        }
+        let offset: u64 = 0
+        while offset < frames {
+            let n = std.num.min(frames - offset, 256)
+            let at = buffer + offset * 4
+            for i in 0..n {
+                p.scratch[i] = std.f32.from_bits(rd32(at + i * 4))
+            }
+            p.changer.push(p.scratch[0..n])
+            let end = p.changer.pushed.to_f64()
+            p.changer.pull(mut p.scratch[0..n], end)
+            for i in 0..n { wr32(at + i * 4, p.scratch[i].to_bits()) }
+            offset += n
+        }
+    }
+}
+
+// WriteMix は全クライアントの合計に対して 1 回。ReadInput は何回読んでも同じ変換済み音声。
+fn write_mix(state: u64, first: i64, frames: u32, buffer: u64) needs { std.Unsafe, Sys, ProcessorFns } {
+    let mix = Sys.current(state + AT_CONTROL)
+    let n = frames.to_u64()
+    if mix == OFF {
+        wr64(state + AT_NEXT, OFF)
+        let _ = Sys.memset(buffer, 0, n * 4)
+    } else {
+        let bytes = std.mem.size_of<Processor>()
+        let initial = state + AT_TEMPLATE
+        let active = initial + bytes
+        if first < 0 || rd64(state + AT_NEXT) != first.to_u64() {
+            let _ = Sys.copy(active, initial, bytes)
+        }
+        ProcessorFns.render(ProcessorFns.render_fn().raw(), active, mix, buffer, n)
+        wr64(state + AT_NEXT, (first + n.to_i64()).to_u64())
+    }
+    transfer(state, true, first, frames, buffer)
 }

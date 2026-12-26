@@ -102,3 +102,8 @@ int32_t koe_defaults(uint64_t control) {
 size_t koe_temp_dir(char *path, size_t size) {
     return confstr(_CS_DARWIN_USER_TEMP_DIR, path, size);
 }
+
+int64_t koe_state_size(int32_t fd) {
+    struct stat info;
+    return fstat(fd, &info) ? -1 : info.st_size;
+}

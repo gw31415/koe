@@ -78,9 +78,9 @@ priv fn snr_db(x: [f32], y: [f32], lag: u64) -> f64 {
     10.0 * std.f64.log10(s / e)
 }
 
-test "pitch 0・formant 0 は 120 サンプル遅れの入力そのもの(SNR 40dB 以上)" {
+test "pitch 0・formant 0 は 88 サンプル遅れの入力そのもの(SNR 40dB 以上)" {
     let c = Changer.new(48000)
-    assert c.latency_samples() == 120
+    assert c.latency_samples() == 88
     for f0 in [85.0f64, 110.0, 220.0, 410.0] {
         let x = mixed(f0)
         let y = run(x, 0.0, 0.0, 32)
@@ -236,9 +236,9 @@ test "フォルマントを変えると共鳴は狙いから 4% 以内、F0 は 
 
 test "ブロックの切り方で出力は変わらない" {
     let x = mixed(130.0)
-    for (p, f) in [(0.0f32, 0.0f32), (5.0, -4.0), (-7.0, 6.0), (12.0, 12.0)] {
+    for (p, f) in [(0.0f32, 0.0f32), (0.0, 1.5), (5.0, -4.0), (-7.0, 6.0), (12.0, 12.0)] {
         let base = run(x, p, f, 32)
-        for block in [16u64, 128, 512] {
+        for block in [15u64, 16, 64, 128, 512] {
             let y = run(x, p, f, block)
             let same = true
             for i in 0..y.len() {
@@ -486,4 +486,86 @@ test "フォルマント上げの補間は発声が終わった後に残らな�
     for _ in 0..4800 { x.push(0.0) }
     let y = run(x, 0.0, 12.0, 16)
     for i in 26400..y.len() { assert y[i] == 0.0 }
+}
+
+test "短い雑音の後、無音を挟まずに元の母音の変換に戻る" {
+    // 低い声でマークの位置がずれる場合と、倍周期に固定される場合。
+    for (hz, len) in [(85.0f64, 240u64), (150.0, 240), (220.0, 144)] {
+        for st in [1.5f32, 6.0] {
+            let x = voice(24000, hz, 1.0)
+            let clean = run(x, 0.0, st, 16)
+            let seed: u64 = 391
+            for i in 12000..12000 + len {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                x[i] = 0.03 * (seed.to_f32() / 1073741824.0 - 1.0)
+            }
+            let y = run(x, 0.0, st, 16)
+            // 雑音の終了から 60ms 後以降を、同じ位置の無雑音版と比べる。
+            let start = 12000 + len + 2880
+            assert snr_db(clean[start..24000], y[start..24000], 0) > 18.0
+        }
+    }
+}
+
+test "フォルマントを上げても安定した有声音の読み出しが 1 周期前に飛ばない" {
+    let x = voice(24000, 110.0, 1.0)
+    for st in [1.5f32, 4.0, 7.0, 12.0] {
+        let c = Changer.new(48000)
+        c.set(0.0, st)
+        let out: [f32; 15] = [0.0; 15]
+        let checked: u64 = 0
+        let last = -1.0
+        for k in 0..1600 {
+            let end = (k + 1) * 15
+            c.push(x[k * 15..end])
+            c.pull(mut out, end.to_f64())
+            let g = c.grains[c.newest]
+            if k > 800 && g.voiced && g.s != last {
+                last = g.s
+                let age = g.s - g.a
+                assert age >= DELAY.to_f64() - 0.001
+                assert age < 0.75 * c.ana.period.to_f64()
+                if st == 1.5 { assert age < DELAY.to_f64() + 0.001 }
+                checked += 1
+            }
+        }
+        // 110 Hz × 0.25 秒で約 27 粒。補間だけの区間は同じ粒を数え直さない。
+        assert checked >= 26 && checked <= 29
+    }
+}
+
+/// 基音が優勢な声。3 成分の位相をずらし、窓の掛け直しで生じる倍音も検出する。
+priv fn soft_voice(f0: f64) -> Vec<f32> {
+    let x: Vec<f32> = Vec.with_capacity(72000)
+    for i in 0..72000 {
+        let t = std.f64.TAU * f0 * i.to_f64() / SR
+        let v = 0.2 * std.f64.sin(t) + 0.025 * std.f64.cos(2.0 * t + 0.3) + 0.014 * std.f64.sin(3.0 * t - 0.7)
+        x.push(v.to_f32())
+    }
+    x
+}
+
+test "フォルマント変換で基音と低次倍音のレベル差を保ち、ピッチ変更にも追従する" {
+    for f0 in [110.0f64, 125.0, 171.0, 195.0] {
+        let x = soft_voice(f0)
+        for (pitch, formant_st) in [(0.0f32, 1.5f32), (0.0, -2.0), (4.0, 2.0)] {
+            let y = run(x, pitch, formant_st, 15)
+            let out_hz = f0 * std.f64.exp2(pitch.to_f64() / 12.0)
+            let gain = level_at(y, out_hz) - level_at(x, f0)
+            assert gain.abs() < 1.0
+            for k in [2.0f64, 3.0] {
+                if k * f0 > 400.0 { continue }
+                let change = level_at(y, k * out_hz) - level_at(x, k * f0)
+                assert (change - gain).abs() < 1.5
+            }
+        }
+    }
+}
+
+test "フォルマント +1.5 で低次倍音を含む声の位相は 88 サンプル遅れのまま" {
+    let x = soft_voice(125.0)
+    let y = run(x, 0.0, 1.5, 1)
+    let block = run(x, 0.0, 1.5, 512)
+    for i in 0..y.len() { assert y[i] == block[i] }
+    assert snr_db(x[12000..72000], y[12000..72000], 88) > 40.0
 }

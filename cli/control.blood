@@ -77,7 +77,7 @@ pub fn values_line(control: u64) -> str needs { Atom } {
 
 priv const LOCK_EXCLUSIVE: i32 = 2
 priv const LOCK_NOW: i32 = 4
-priv const CONTROL_BYTES: u64 = 16
+priv const CONTROL_BYTES: u64 = 24
 
 /// `runner` は、動いているものが他に無く、自分が動く役になったこと。ロックは `fd` を閉じるまで持つ。
 @derive(Copy)
@@ -137,9 +137,15 @@ priv fn attach_configured(dir: str, args: Args, config: bool) -> Attach needs { 
     let _ = Libc.flock(setup, LOCK_EXCLUSIVE)
     let fd = open_file("$dir/state")?
     let runner = Libc.flock(fd, LOCK_EXCLUSIVE | LOCK_NOW) == 0
-    if runner { let _ = Libc.ftruncate(fd, 16) }
+    if runner && Libc.ftruncate(fd, CONTROL_BYTES.to_i64()) != 0 {
+        fail ControlFailed { line: "Cannot initialize state file" }
+    }
+    if !runner && Libc.state_size(fd) != CONTROL_BYTES.to_i64() {
+        fail ControlFailed { line: "Quit the older version of Koe first." }
+    }
     let control = Libc.mmap(0, CONTROL_BYTES, 3, 1, fd, 0)
     if control == 0xFFFF_FFFF_FFFF_FFFF { fail ControlFailed { line: "Cannot map state file" } }
+    if runner { Atom.store(control + 16, 0) }
     if runner && config && Libc.defaults(control) != 0 {
         let _ = Libc.close(fd)
         fail ControlFailed { line: "Cannot read koe/config.toml. Use pitch and formant numbers from -12 to +12." }

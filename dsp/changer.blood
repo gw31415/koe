@@ -1,13 +1,13 @@
 namespace dsp
 
-/// 入力の遅れ。2.5ms。うち 32 サンプルは声門マークの確定に使う。
+/// 入力の遅れ。48kHz で約 1.83ms。うち 32 サンプルは声門マークの確定に使う。
 /// 下の長さはどれも 48kHz のときのサンプル数で、別の標本化周波数では時間が同じになるよう伸び縮みさせる。
-pub const DELAY: u64 = 120
+pub const DELAY: u64 = 88
 /// マークの前に取る長さ。マークは声門パルスの少し後ろに付くので、短いとパルスが立ち上がりで
 /// 削れて次のパルスが下げ側に混ざり、包絡の谷が埋まる。
-const PRE: u64 = 88
+const PRE: u64 = 56
 /// のりしろ。短いと低い成分が高い帯域へ漏れる。
-const RAMP: u64 = 80
+const RAMP: u64 = 40
 /// 無声の粒の間隔(3.5ms)。
 const UNVOICED_HOP: f64 = 168.0
 /// 入力の輪。周期推定の 2 周期分(1476)より十分長く、マスクで添字が trap しない 2 の冪。
@@ -30,6 +30,8 @@ pub struct Grain {
     pub onset: f64
     pub s: f64
     pub a: f64
+    pub low: Harmonics
+    pub pitch: f64
     pub speed: f64
     pub band: Band
     pub fall: f64
@@ -58,6 +60,7 @@ pub struct Changer {
     pub kernel: Kernel
     pub ana: Analysis
     pub grains: [Grain; 16]
+    pub previous: Grain
     pub newest: u64
     pub s_last: f64
     pub used_mark: u64
@@ -82,7 +85,7 @@ pub fn Changer.new(sample_rate: u32) -> Changer requires sample_rate >= 8000 && 
         ramp[i] = (0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / ramp_len.to_f64())).to_f32()
     }
     let empty = Grain {
-        on: false, onset: 0.0, s: 0.0, a: 0.0, speed: 1.0, band: Band.new(rate),
+        low: Harmonics.zero(), pitch: 1.0, on: false, onset: 0.0, s: 0.0, a: 0.0, speed: 1.0, band: Band.new(rate),
         up: 1.0, fall: NEVER, gain: 1.0, cut: false, voiced: false, down: 1.0,
     }
     let delay = scaled(DELAY, rate)
@@ -99,6 +102,7 @@ pub fn Changer.new(sample_rate: u32) -> Changer requires sample_rate >= 8000 && 
         kernel: Kernel.new(),
         ana: Analysis.new(rate, delay - pre),
         grains: [empty; 16],
+        previous: empty,
         newest: 0,
         // 最初の粒も入力の先頭を読むときには立ち上がりきっているようにする。
         s_last: delay.to_f64() - UNVOICED_HOP * rate,
@@ -182,10 +186,21 @@ priv fn Changer.render(mut c: Changer, pos: f64) -> f32 {
         weight += w
         let at = g.a + g.speed * (pos - g.s)
         let limit = t.to_f64() - g.band.radius.to_f64()
-        sum += w * g.gain * c.kernel.read(c.ring, std.f64.min(at, limit), g.band)
+        let read = std.f64.min(at, limit)
+        // 窓で切り出す前に低次成分を分離し、周期ごとの音量変調を避ける。
+        sum += w * g.gain * (c.kernel.read(c.ring, read, g.band) - g.low.at(read))
     }
     let latest = c.grains[c.newest]
-    soft_limit(c.tail.mix(sum, weight, latest.voiced && latest.speed > 1.0))
+    // 低次成分にはフォルマント倍率・窓の減衰・尾部の反復を掛けない。
+    // 声門マーク間をピッチ倍率で進み、次の粒の立ち上がりだけで交差させる。
+    let low = latest.low.at(latest.a + latest.pitch * (pos - latest.s))
+    if pos < latest.onset + latest.up.to_f64() {
+        let prev = c.previous
+        let before = prev.low.at(prev.a + prev.pitch * (pos - prev.s))
+        let mix = c.ramp_at((pos - latest.onset) * c.ramp_len.to_f64() / latest.up.to_f64())
+        low = before + mix * (low - before)
+    }
+    soft_limit(low + c.tail.mix(sum, weight, latest.voiced && latest.speed > 1.0))
 }
 
 priv fn Changer.ramp_at(c: Changer, d: f64) -> f32 {
@@ -226,7 +241,7 @@ priv fn Changer.schedule(mut c: Changer, pos: f64) {
         let s = c.s_last + c.unvoiced_hop
         if pos >= s - pre {
             c.used_mark = c.ana.mark_count
-            c.start_voiced(pos, s)
+            c.start_voiced(pos, s, false)
         }
         return
     }
@@ -237,22 +252,22 @@ priv fn Changer.schedule(mut c: Changer, pos: f64) {
         let s = m + c.delay.to_f64()
         if n != c.used_mark && s - c.s_last > 0.5 * period && pos >= s - pre {
             c.used_mark = n
-            c.start_voiced(pos, s)
+            c.start_voiced(pos, s, true)
         } else if pos >= c.s_last + 1.25 * period - pre || (c.formant == 1.0 && pos >= c.grains[c.newest].fall) {
             // 有声になった直後は周期の推定が伸びて、前の粒が先に終わることがある。共鳴を変えるときの
             // 隙間は意図したものなので、そこで継ぐと山が二重になる。
             // マークが間に合わないときは周期どおりに継いで、穴を開けない。
-            c.start_voiced(pos, pos + pre)
+            c.start_voiced(pos, pos + pre, false)
         }
     } else {
         let s = c.s_last + period / p
         if pos >= s - pre {
-            c.start_voiced(pos, s)
+            c.start_voiced(pos, s, false)
         }
     }
 }
 
-priv fn Changer.start_voiced(mut c: Changer, pos: f64, planned: f64) {
+priv fn Changer.start_voiced(mut c: Changer, pos: f64, planned: f64, on_mark: bool) {
     let pre = c.pre.to_f64()
     // 無声から戻った直後など予定が過去なら、今から立ち上げる。
     let s = if planned < pos - 0.5 * c.ana.period.to_f64() { pos + pre } else { planned }
@@ -271,7 +286,15 @@ priv fn Changer.start_voiced(mut c: Changer, pos: f64, planned: f64) {
     let aligned = s - c.delay.to_f64()
     let locked = (p - 1.0).abs() < 0.0001 && (f - 1.0).abs() < 0.0001
     // 両方 0 なら遅らせた入力そのものを読む。マークが遅れた代替の粒でも位相がずれない。
-    let a = if locked { aligned } else { c.ana.newest_mark_at_or_before(bound) ?? std.f64.min(aligned, bound) }
+    let a = if locked {
+        aligned
+    } else if on_mark && s == planned && f > 1.0 {
+        // 合成位置が今回の分析マークで決まった粒だけは、読み出しを
+        // 未来に出ない位置まで戻せばよい。丸ごと 1 周期前の声に戻さない。
+        std.f64.min(aligned, bound)
+    } else {
+        c.ana.newest_mark_at_or_before(bound) ?? std.f64.min(aligned, bound)
+    }
     let pg = std.f64.pow(p, if p > 1.0 { PITCH_UP_GAIN } else { PITCH_DOWN_GAIN })
     let gain = (pg * std.f64.pow(f, if f > 1.0 { FORMANT_UP_GAIN } else { FORMANT_DOWN_GAIN })).to_f32()
     // 恒等では次の粒ののりしろと相補でないといけないので、長く下げるのは離れたときだけ。
@@ -279,7 +302,11 @@ priv fn Changer.start_voiced(mut c: Changer, pos: f64, planned: f64) {
     let down = if off < 0.05 { short } else { std.f64.max(short, std.f64.min(FALL * period / f, reach)) }
     // 高い声では次の粒までに立ち上がりきる長さにする。マーク探索の揺れ(±15%)も見込む。
     let up = std.f64.min(short, 0.85 * period / p)
+    let low = if locked { Harmonics.zero() } else {
+        Harmonics.fit(c.ring, c.ana.next - 1, period, c.rate)
+    }
     c.add(Grain {
+        low, pitch: p,
         on: true, onset: std.f64.max(pos - 1.0, s - pre), s, a, speed: f, band,
         up: up.to_f32(), fall: s + reach + short - down, gain, cut: p <= f * 1.0001, voiced: true, down: down.to_f32(),
     })
@@ -295,6 +322,7 @@ priv fn Changer.start_unvoiced(mut c: Changer, pos: f64, planned: f64) {
     let band = Band.new(c.rate * f)
     let a = std.f64.min(s - c.delay.to_f64(), s - band.radius.to_f64() - ahead)
     c.add(Grain {
+        low: Harmonics.zero(), pitch: 1.0,
         on: true, onset: std.f64.max(pos - 1.0, s - pre), s, a, speed: f, band,
         up: c.ramp_len.to_f32(), fall: s + 1.3 * hop - pre, gain: 1.0,
         cut: true, voiced: false, down: c.ramp_len.to_f32(),
@@ -321,6 +349,7 @@ priv fn Changer.add(mut c: Changer, next: Grain) {
             break
         }
     }
+    c.previous = prev
     c.grains[slot] = g
     c.newest = slot
     c.s_last = g.s

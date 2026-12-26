@@ -1,0 +1,80 @@
+namespace dsp
+
+/// 直前の 1 周期に含まれる基音〜第 3 倍音。位相の基準はその区間の末尾。
+@repr(C) @derive(Copy)
+pub struct Harmonics {
+    priv end: f64
+    priv omega: f64
+    priv c1: f32
+    priv s1: f32
+    priv c2: f32
+    priv s2: f32
+    priv c3: f32
+    priv s3: f32
+}
+
+pub fn Harmonics.zero() -> Harmonics {
+    Harmonics { end: 0.0, omega: 0.0, c1: 0.0, s1: 0.0, c2: 0.0, s2: 0.0, c3: 0.0, s3: 0.0 }
+}
+
+/// 母音の共鳴まで固定しないよう、400〜600Hz で保護を徐々に外す。
+priv fn protection(hz: f64) -> f64 {
+    std.f64.clamp((600.0 - hz) / 200.0, 0.0, 1.0)
+}
+
+/// Goertzel の再帰。1 周期を 1 回だけ走査して 3 つの周波数に射影する。
+@derive(Copy)
+priv struct Bin {
+    priv last: f64
+    priv prior: f64
+}
+
+priv fn Bin.step(mut b: Bin, x: f64, cosine: f64) {
+    let next = x + 2.0 * cosine * b.last - b.prior
+    b.prior = b.last
+    b.last = next
+}
+
+pub fn Harmonics.fit(x: [f32], end: u64, period: f64, rate: f64) -> Harmonics {
+    let n = (period + 0.5).to_u64()
+    if n < 7 || end + 1 < n { return Harmonics.zero() }
+    // 解析は整数長の直交基底、合成は推定した小数周期を使う。
+    let w = std.f64.TAU / n.to_f64()
+    let c = std.f64.cos(w)
+    let s = std.f64.sin(w)
+    let c2 = 2.0 * c * c - 1.0
+    let c3 = 2.0 * c * c2 - c
+    let h1 = Bin { last: 0.0, prior: 0.0 }
+    let h2 = h1
+    let h3 = h1
+    for i in end + 1 - n..end + 1 {
+        let z = x[i & MASK].to_f64()
+        h1.step(z, c)
+        h2.step(z, c2)
+        h3.step(z, c3)
+    }
+    let hz = 48000.0 * rate / period
+    let g1 = 2.0 * protection(hz) / n.to_f64()
+    let g2 = 2.0 * protection(2.0 * hz) / n.to_f64()
+    let g3 = 2.0 * protection(3.0 * hz) / n.to_f64()
+    Harmonics {
+        end: end.to_f64(), omega: std.f64.TAU / period,
+        c1: ((h1.last - c * h1.prior) * g1).to_f32(),
+        s1: (s * h1.prior * g1).to_f32(),
+        c2: ((h2.last - c2 * h2.prior) * g2).to_f32(),
+        s2: (2.0 * s * c * h2.prior * g2).to_f32(),
+        c3: ((h3.last - c3 * h3.prior) * g3).to_f32(),
+        s3: ((2.0 * c2 + 1.0) * s * h3.prior * g3).to_f32(),
+    }
+}
+
+pub fn Harmonics.at(h: Harmonics, pos: f64) -> f32 {
+    if h.omega == 0.0 { return 0.0 }
+    let phase = (pos - h.end) * h.omega
+    let c = std.f64.cos(phase).to_f32()
+    let s = std.f64.sin(phase).to_f32()
+    let c2 = 2.0 * c * c - 1.0
+    let s2 = 2.0 * s * c
+    let y = h.c1 * c - h.s1 * s + h.c2 * c2 - h.s2 * s2
+    y + h.c3 * (2.0 * c * c2 - c) - h.s3 * (2.0 * c * s2 - s)
+}

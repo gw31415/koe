@@ -1,5 +1,9 @@
 namespace koe_driver;
 
+const SEL_CUSTOM: u32 = 0x63757374 // cust
+pub const SEL_MONITOR: u32 = 0x646D6F6E // dmon
+pub const SEL_MIX: u32 = 0x6B6D6978 // kmix
+const TYPE_PLIST: u32 = 0x706C7374 // plst
 const SEL_BASE_CLASS: u32 = 0x62636C73u32
 const SEL_CLASS: u32 = 0x636C6173u32
 const SEL_OWNER: u32 = 0x73746476u32
@@ -157,6 +161,10 @@ fn device_property(sel: u32, scope: u32, live: Live) -> Reply {
     if sel == SEL_OWNER { return value(OBJ_PLUGIN) }
     if sel == SEL_NAME { return text(.Name) }
     if sel == SEL_MANUFACTURER { return text(.Manufacturer) }
+    if sel == SEL_CUSTOM {
+        return array(12, 24, [pair(SEL_MIX, TYPE_PLIST), pair(0, SEL_MONITOR), pair(TYPE_PLIST, 0), 0, 0, 0, 0])
+    }
+    if (sel == SEL_MIX || sel == SEL_MONITOR) && scope == SCOPE_GLOBAL { return words(8, [0u64; 7]) }
     if sel == SEL_DEVICE_UID { return text(.Uid) }
     if sel == SEL_MODEL_UID { return text(.ModelUid) }
     if sel == SEL_OWNED || sel == SEL_STREAMS { return scoped_streams(scope) }
@@ -167,6 +175,7 @@ fn device_property(sel: u32, scope: u32, live: Live) -> Reply {
     if sel == SEL_RUNNING { return value(if live.running > 0u32 { 1u32 } else { 0u32 }) }
     if sel == SEL_CAN_DEFAULT { return value(if scope == SCOPE_INPUT { 1u32 } else { 0u32 }) }
     if sel == SEL_CAN_SYSTEM { return value(0u32) }
+    if sel == SEL_LATENCY && scope == SCOPE_INPUT { return value(dsp.DELAY.to_u32()) }
     if sel == SEL_LATENCY || sel == SEL_SAFETY { return value(0u32) }
     if sel == SEL_CONTROLS { return no_ids() }
     if sel == SEL_RATE { return real(SAMPLE_RATE) }
@@ -210,7 +219,7 @@ pub fn property(object: u32, sel: u32, scope: u32, live: Live) -> Reply {
 }
 
 pub fn settable(object: u32, sel: u32) -> bool {
-    if object == OBJ_DEVICE { return sel == SEL_RATE }
+    if object == OBJ_DEVICE { return sel == SEL_RATE || sel == SEL_MIX || sel == SEL_MONITOR }
     if object == OBJ_STREAM_IN || object == OBJ_STREAM_OUT {
         return sel == SEL_ACTIVE || sel == SEL_VIRTUAL_FORMAT || sel == SEL_PHYSICAL_FORMAT
     }

@@ -1,11 +1,6 @@
 /// 装置の口。試験では偽の装置に差し替える。
 namespace koe;
 
-pub const TRANSPORT_BUILTIN: u32 = 0x626C746E
-pub const TRANSPORT_VIRTUAL: u32 = 0x76697274
-pub const TRANSPORT_AGGREGATE: u32 = 0x67727570
-pub const TRANSPORT_AUTO_AGGREGATE: u32 = 0x66677270
-
 pub struct Device {
     pub id: u32
     pub name: str
@@ -23,22 +18,14 @@ pub struct Reported {
     pub stream: u32
 }
 
-/// 動かしている IOProc の番号。
-@derive(Copy)
-pub struct Running {
-    pub mic: u32
-    pub out: u32
-    pub mic_proc: u64
-    pub out_proc: u64
-    pub link: u64
+pub fn find_koe(devices: Vec<Device>) -> Option<u64> {
+    for i in 0..devices.len() {
+        if devices[i].uid == "Koe_UID" { return .Some(i) }
+    }
+    .None
 }
 
 pub service Audio {
-    /// 装置の一覧か既定の入力が変わったら、番地 `changed` に 1 を書く。
-    fn watch(changed: u64);
-    /// 使っているマイクの標本化周波数か生死が変わったら同じく 1 を書く。
-    fn watch_mic(device: u32, changed: u64);
-    fn unwatch_mic(device: u32, changed: u64);
     fn devices() -> Vec<Device>;
     fn default_input() -> u32;
     fn sample_rate(device: u32) -> f64;
@@ -46,9 +33,5 @@ pub service Audio {
     fn buffer_frames(device: u32) -> u32;
     /// 自分のプロセスだけに効く値。
     fn set_buffer_frames(device: u32, frames: u32);
-    /// `engine` は初期化済みの Engine の番地。始められなければ `None`。
-    fn start(mic: u32, out: u32, link: u64, engine: u64) -> Option<Running>;
-    fn stop(running: Running);
-    fn alive(device: u32) -> bool;
     fn reported(device: u32, input: bool) -> Reported;
 }

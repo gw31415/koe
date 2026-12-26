@@ -85,18 +85,19 @@ fn fill_table(at: u64) needs { std.Unsafe, Table } {
 @export("KoeDriverFactory")
 pub fn koe_driver_factory(_allocator: u64, type_uuid: u64) -> u64 {
     provide { std.Unsafe } {
-        provide { Sys, Cf, Table } {
+        provide { Sys, Cf, Table, ProcessorFns } {
             create(type_uuid)
         }
     }
 }
 
-fn create(type_uuid: u64) -> u64 needs { std.Unsafe, Sys, Cf, Table } {
+fn create(type_uuid: u64) -> u64 needs { std.Unsafe, Sys, Cf, Table, ProcessorFns } {
     if type_uuid == 0u64 { return 0u64 }
     let asked: Uuid = Cf.uuid_bytes(type_uuid)
     if asked.lo != TYPE_LO || asked.hi != TYPE_HI { return 0u64 }
-    let state: u64 = Sys.calloc(1u64, STATE_BYTES)
+    let state: u64 = Sys.calloc(1u64, AT_TEMPLATE + 2 * std.mem.size_of<Processor>())
     if state == 0u64 { return 0u64 }
+    ProcessorFns.init(ProcessorFns.init_fn().raw(), state + AT_TEMPLATE)
     fill_table(state + AT_VTABLE)
     wr64(state + AT_VTABLE_PTR, state + AT_VTABLE)
     wr32(state + AT_REFS, 1u32)
@@ -159,10 +160,18 @@ fn koe_destroy_device(_driver: u64, _device: u32) -> i32 { ERR_UNSUPPORTED }
 fn device_only(device: u32) -> i32 { if device == OBJ_DEVICE { OK } else { ERR_BAD_OBJECT } }
 
 @c_fn("koe_add_device_client")
-fn koe_add_device_client(_driver: u64, device: u32, _client: u64) -> i32 { device_only(device) }
+fn koe_add_device_client(driver: u64, device: u32, client: u64) -> i32 {
+    if device != OBJ_DEVICE { return ERR_BAD_OBJECT }
+    provide { Sys } { Sys.monitor_client(driver + AT_MONITOR, client, 1u32) }
+    OK
+}
 
 @c_fn("koe_remove_device_client")
-fn koe_remove_device_client(_driver: u64, device: u32, _client: u64) -> i32 { device_only(device) }
+fn koe_remove_device_client(driver: u64, device: u32, client: u64) -> i32 {
+    if device != OBJ_DEVICE { return ERR_BAD_OBJECT }
+    provide { Sys } { Sys.monitor_client(driver + AT_MONITOR, client, 0u32) }
+    OK
+}
 
 @c_fn("koe_perform_change")
 fn koe_perform_change(_driver: u64, device: u32, _action: u64, _info: u64) -> i32 { device_only(device) }
@@ -197,7 +206,7 @@ fn koe_get_property_data_size(
 fn koe_get_property_data(
     driver: u64,
     object: u32,
-    _pid: i32,
+    pid: i32,
     address: u64,
     qualifier_size: u32,
     qualifier: u64,
@@ -206,7 +215,7 @@ fn koe_get_property_data(
     out: u64,
 ) -> i32 {
     provide { std.Unsafe } {
-        provide { Cf } { get_data(driver, object, address, qualifier_size, qualifier, capacity, out_size, out) }
+        provide { Cf } { get_data(driver, pid, object, address, qualifier_size, qualifier, capacity, out_size, out) }
     }
 }
 
@@ -214,24 +223,24 @@ fn koe_get_property_data(
 fn koe_set_property_data(
     driver: u64,
     object: u32,
-    _pid: i32,
+    pid: i32,
     address: u64,
     _qualifier_size: u32,
     _qualifier: u64,
     size: u32,
     data: u64,
 ) -> i32 {
-    provide { std.Unsafe } { provide { Cf, Host } { set_data(driver, object, address, size, data) } }
+    provide { std.Unsafe } { provide { Cf, Host } { set_data(driver, pid, object, address, size, data) } }
 }
 
 @c_fn("koe_start_io")
-fn koe_start_io(driver: u64, device: u32, _client: u32) -> i32 {
-    provide { std.Unsafe } { provide { Sys } { start_io(driver, device) } }
+fn koe_start_io(driver: u64, device: u32, client: u32) -> i32 {
+    provide { std.Unsafe } { provide { Sys } { start_io(driver, device, client) } }
 }
 
 @c_fn("koe_stop_io")
-fn koe_stop_io(driver: u64, device: u32, _client: u32) -> i32 {
-    provide { std.Unsafe } { provide { Sys } { stop_io(driver, device) } }
+fn koe_stop_io(driver: u64, device: u32, client: u32) -> i32 {
+    provide { std.Unsafe } { provide { Sys } { stop_io(driver, device, client) } }
 }
 
 @c_fn("koe_get_zero_time_stamp")
@@ -274,7 +283,7 @@ fn koe_do_io(
     buffer: u64,
     _secondary: u64,
 ) -> i32 {
-    provide { std.Unsafe } { do_io(driver, device, operation, frames, cycle, buffer) }
+    provide { std.Unsafe } { provide { Sys, ProcessorFns } { do_io(driver, device, operation, frames, cycle, buffer) } }
 }
 
 @c_fn("koe_end_io")
