@@ -9,7 +9,7 @@ const HELP: str = """
     動いている間に同じ形で打つと値だけが変わり、省いた方は今のままです。
     """
 
-const NO_KOE: str = "仮想デバイス Koe が入っていません。入れ方は ~/ghq/local/koe/README.md の「入れ方」にあります。"
+const NO_KOE: str = "仮想デバイス Koe が入っていません。入れ方は ~/ghq/github.com/gw31415/koe/README.md の「入れ方」にあります。"
 
 const SILENT: str = "マイクの音が届いていません。システム設定 > プライバシーとセキュリティ > マイク で、このターミナルを許可してください。"
 

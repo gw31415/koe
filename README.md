@@ -11,7 +11,7 @@
 [Blood](https://github.com/anomalyco/blood) 0.0.23 と Xcode が要る。driver の署名には「Developer ID Application」の証明書が要る。
 
 ```sh
-cd ~/ghq/local/koe
+cd ~/ghq/github.com/gw31415/koe
 cli/build.sh       # cli/build/koe
 driver/build.sh    # driver/build/Koe.driver
 ```
