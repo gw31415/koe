@@ -7,11 +7,8 @@ const MARK_MASK: u64 = 63
 /// 600Hz と 65Hz の周期。
 const MIN_PERIOD: u64 = 80
 const MAX_PERIOD: u64 = 738
-const MIN_LAG: u64 = 20
-const MAX_LAG: u64 = 185
 /// 窓を周期に合わせると、高い声の候補で声道の共鳴 1 周期ぶんが似て見える。下限を置く。
 const MIN_WINDOW: u64 = 384
-const DEC_MIN_WINDOW: u64 = 96
 const HOP: u64 = 64
 const ONSET: u64 = 24
 const MATCH_WINDOW: u64 = 240
@@ -29,6 +26,7 @@ const JUMP: f32 = 0.12
 pub struct Analysis {
     priv min_period: u64
     priv max_period: u64
+    priv stride: u64
     priv min_lag: u64
     priv max_lag: u64
     priv min_window: u64
@@ -48,6 +46,7 @@ pub struct Analysis {
     priv hp: [f32; 16384]
     priv dec: [f32; 4096]
     priv score: [f32; 384]
+    priv pole: f32
     priv x1: f32
     priv y1: f32
     priv jump: f32
@@ -55,13 +54,17 @@ pub struct Analysis {
 }
 
 pub fn Analysis.new(rate: f64, look: u64) -> Analysis {
+    // 粗い探索を約 12kHz に保つ。低い標本化周波数での間引き過ぎと、96kHz での計算量の増大を防ぐ。
+    let stride = scaled(4, rate)
+    let dec_rate = rate / stride.to_f64()
     Analysis {
+        stride,
         min_period: scaled(MIN_PERIOD, rate),
         max_period: scaled(MAX_PERIOD, rate),
-        min_lag: scaled(MIN_LAG, rate),
-        max_lag: scaled(MAX_LAG, rate),
+        min_lag: scaled(MIN_PERIOD, dec_rate),
+        max_lag: scaled(MAX_PERIOD, dec_rate),
         min_window: scaled(MIN_WINDOW, rate),
-        dec_min_window: scaled(DEC_MIN_WINDOW, rate),
+        dec_min_window: scaled(MIN_WINDOW, dec_rate),
         hop: scaled(HOP, rate),
         onset: scaled(ONSET, rate),
         match_window: scaled(MATCH_WINDOW, rate),
@@ -76,6 +79,7 @@ pub fn Analysis.new(rate: f64, look: u64) -> Analysis {
         hp: [0.0; 16384],
         dec: [0.0; 4096],
         score: [0.0; 384],
+        pole: std.f64.pow(0.995, 1.0 / rate).to_f32(),
         x1: 0.0,
         y1: 0.0,
         jump: 0.0,
@@ -106,12 +110,14 @@ pub fn Analysis.step(mut a: Analysis, ring: [f32]) {
     a.next += 1
     let x = ring[i & MASK]
     // 解析側だけの高域通過。音の経路には掛けない。
-    let y = x - a.x1 + 0.995 * a.y1
+    let y = x - a.x1 + a.pole * a.y1
     a.x1 = x
     a.y1 = if y.abs() < 1.0e-20 { 0.0 } else { y }
     a.hp[i & MASK] = a.y1
-    if i % 4 == 3 {
-        a.dec[(i / 4) & DEC_MASK] = (a.hp[i & MASK] + a.hp[(i - 1) & MASK] + a.hp[(i - 2) & MASK] + a.hp[(i - 3) & MASK]) * 0.25
+    if a.next % a.stride == 0 {
+        let sum: f32 = 0.0
+        for j in 0..a.stride { sum += a.hp[(i - j) & MASK] }
+        a.dec[(i / a.stride) & DEC_MASK] = sum / a.stride.to_f32()
     }
     if i % a.hop == a.hop - 1 {
         a.estimate(i)
@@ -129,12 +135,13 @@ priv fn Analysis.estimate(mut a: Analysis, i: u64) {
         a.voiced = false
         return
     }
-    let lag = a.coarse(i / 4)
+    // 推定の時刻が間引きの境界と合わないときも、書き終えた値までを使う。
+    let lag = a.coarse(a.next / a.stride - 1)
     if lag == 0 {
         a.voiced = false
         return
     }
-    let (period, r) = a.refine(i, 4 * lag)
+    let (period, r) = a.refine(i, a.stride * lag)
     let threshold: f32 = if a.voiced { VOICE_OFF } else { VOICE_ON }
     if period == 0.0 || r < threshold {
         // 低い声は 1 回だけ相関が落ちることがあり、そこで切ると鎖が作り直しになる。
@@ -187,7 +194,7 @@ priv fn Analysis.coarse(mut a: Analysis, k: u64) -> u64 {
         }
     }
     if a.voiced && pick != 0 {
-        let prev = a.period * 0.25
+        let prev = a.period / a.stride.to_f32()
         let near: u64 = 0
         for lag in first..=top {
             if a.is_peak(lag) && (lag.to_f32() - prev).abs() < 0.2 * prev && (near == 0 || a.score[lag] > a.score[near]) {
@@ -315,28 +322,46 @@ priv fn energy(x: [f32], from: u64, len: u64, mask: u64) -> f32 {
     e
 }
 
-/// `from` から len と、その `lag` 前の len の正規化相互相関。
-priv fn ncc(x: [f32], from: u64, lag: u64, len: u64, mask: u64) -> f32 {
-    let xy: f32 = 0.0
-    let xx: f32 = 0.0
-    let yy: f32 = 0.0
-    for k in 0..len {
-        let u = x[(from + k) & mask]
-        let v = x[(from + k - lag) & mask]
+/// 輪の境界をまたぐ 4 標本だけは、1 つずつ折り返して読む。
+@inline(always)
+priv fn load4(x: [f32], i: u64, mask: u64) -> simd<f32, 4> {
+    let at = i & mask
+    if at + 3 <= mask { return std.simd.f32x4.load_slice(x, at) }
+    std.simd.f32x4.from_array([x[at], x[(at + 1) & mask], x[(at + 2) & mask], x[(at + 3) & mask]])
+}
+
+/// 声門マークの探索では比較先の窓が同じなので、そちらのエネルギーは省ける。
+@inline(always)
+priv fn correlation(x: [f32], u0: u64, v0: u64, len: u64, mask: u64, both: bool) -> f32 {
+    let uv = std.simd.f32x4.splat(0.0)
+    let uu = std.simd.f32x4.splat(0.0)
+    let vv = std.simd.f32x4.splat(0.0)
+    let k: u64 = 0
+    while k + 4 <= len {
+        let u = load4(x, u0 + k, mask)
+        let v = load4(x, v0 + k, mask)
+        uv = std.simd.f32x4.fma(u, v, uv)
+        uu = std.simd.f32x4.fma(u, u, uu)
+        if both { vv = std.simd.f32x4.fma(v, v, vv) }
+        k += 4
+    }
+    let xy = std.simd.f32x4.reduce_add(uv)
+    let xx = std.simd.f32x4.reduce_add(uu)
+    let yy = if both { std.simd.f32x4.reduce_add(vv) } else { 1.0 }
+    for j in k..len {
+        let u = x[(u0 + j) & mask]
+        let v = x[(v0 + j) & mask]
         xy += u * v
         xx += u * u
-        yy += v * v
+        if both { yy += v * v }
     }
     xy / std.f32.sqrt(xx * yy + 1.0e-20)
 }
 
+priv fn ncc(x: [f32], from: u64, lag: u64, len: u64, mask: u64) -> f32 {
+    correlation(x, from, from - lag, len, mask, true)
+}
+
 priv fn match2(x: [f32], u0: u64, v0: u64, len: u64) -> f32 {
-    let xy: f32 = 0.0
-    let xx: f32 = 0.0
-    for k in 0..len {
-        let u = x[(u0 + k) & MASK]
-        xy += u * x[(v0 + k) & MASK]
-        xx += u * u
-    }
-    xy / std.f32.sqrt(xx + 1.0e-20)
+    correlation(x, u0, v0, len, MASK, false)
 }

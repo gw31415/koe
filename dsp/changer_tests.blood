@@ -74,16 +74,16 @@ priv fn snr_db(x: [f32], y: [f32], lag: u64) -> f64 {
     10.0 * std.f64.log10(s / e)
 }
 
-test "pitch 0・formant 0 は 144 サンプル遅れの入力そのもの(SNR 40dB 以上)" {
+test "pitch 0・formant 0 は 120 サンプル遅れの入力そのもの(SNR 40dB 以上)" {
     let c = Changer.new(48000)
-    assert c.latency_samples() == 144
+    assert c.latency_samples() == 120
     for f0 in [85.0f64, 110.0, 220.0, 410.0] {
         let x = mixed(f0)
         let y = run(x, 0.0, 0.0, 32)
-        assert snr_db(x, y, 144) >= 40.0
+        assert snr_db(x, y, DELAY) >= 40.0
         // 遅れが申告と違えば 1 サンプルずれた比較で大きく落ちる。
-        assert snr_db(x, y, 143) < 30.0
-        assert snr_db(x, y, 145) < 30.0
+        assert snr_db(x, y, DELAY - 1) < 30.0
+        assert snr_db(x, y, DELAY + 1) < 30.0
     }
 }
 
@@ -365,4 +365,92 @@ test "48kHz でない入力でも pitch 0・formant 0 は波形を崩さない" 
         assert worst <= limit
     }
     }
+}
+
+/// 変換後の実効値を入力の実効値と比較する。立ち上がりを除き、折り返し以外の雑音も含める。
+priv fn tone_gain_db(rate: u32, hz: f64, pitch: f32, formant_st: f32) -> f64 {
+    let c = Changer.new(rate)
+    c.set(pitch, formant_st)
+    let x: Vec<f32> = [(0.25 * std.f64.sin(std.f64.TAU * hz * i.to_f64() / rate.to_f64())).to_f32() for i in 0..rate.to_u64()]
+    let out: [f32; 32] = [0.0; 32]
+    let power = 0.0
+    for k in 0..1500 {
+        let n = rate.to_u64() * (k + 1) / 1500
+        c.push(x[c.pushed..n])
+        c.pull(mut out, n.to_f64())
+        if k >= 750 {
+            for i in 0..32 { power += out[i].to_f64() * out[i].to_f64() }
+        }
+    }
+    10.0 * std.f64.log10((power + 1.0e-30) / (24000.0 * 0.25 * 0.25 * 0.5))
+}
+
+test "96kHz 入力とフォルマント上げで折り返しを抑え、通過帯域を保つ" {
+    provide { std.sys.Host } {
+        let low = tone_gain_db(96000, 15000.0, 0.0, 0.0)
+        let high = tone_gain_db(96000, 31000.0, 0.0, 0.0)
+        let shifted = tone_gain_db(48000, 17300.0, 0.0, 12.0)
+        std.sys.Stdio.eprintln("96kHz: 15kHz=$low dB 31kHz=$high dB, +12: 17.3kHz=$shifted dB")
+        assert low.abs() < 0.2
+        assert high < -50.0
+        assert shifted < -50.0
+    }
+}
+
+test "高い声を 1 オクターブ上げても粒の立ち上がりが遅れ続けて消えない" {
+    let gain = tone_gain_db(48000, 500.0, 12.0, 12.0)
+    assert gain > -6.0 && gain < 6.0
+}
+
+test "先頭の標本も申告どおりの位置に等倍で出る" {
+    let x: Vec<f32> = Vec.filled(256, 0.0)
+    x[0] = 0.5
+    let y = run(x, 0.0, 0.0, 16)
+    for i in 0..y.len() {
+        assert y[i] == (if i == DELAY { 0.5 } else { 0.0 })
+    }
+}
+
+test "入力の標本化周波数によらず 220Hz の周期を追う" {
+    for rate in [8000u32, 16000, 22050, 32000, 44100, 48000, 88200, 96000] {
+        let c = Changer.new(rate)
+        c.set(4.0, 2.0)
+        let x: Vec<f32> = [(0.3 * std.f64.sin(std.f64.TAU * 220.0 * i.to_f64() / rate.to_f64())).to_f32() for i in 0..rate.to_u64()]
+        let out: [f32; 16] = [0.0; 16]
+        let checked: u64 = 0
+        for k in 1..=3000 {
+            let end = k.to_f64() * rate.to_f64() / 3000.0
+            c.push(x[c.pushed..end.to_u64()])
+            c.pull(mut out, end)
+            if k > 300 {
+                checked += 1
+                assert c.ana.voiced
+                assert (rate.to_f32() / c.ana.period - 220.0).abs() < 1.0
+            }
+        }
+        assert checked == 2700
+    }
+}
+
+test "44.1kHz から 48kHz への変換で 10kHz の波形を保つ" {
+    let c = Changer.new(44100)
+    let w = std.f64.TAU * 10000.0 / 44100.0
+    let x: Vec<f32> = [(0.25 * std.f64.sin(w * i.to_f64())).to_f32() for i in 0..44100]
+    let out: [f32; 16] = [0.0; 16]
+    let error = 0.0
+    for k in 0..3000 {
+        let end = (k + 1).to_f64() * 44100.0 / 3000.0
+        c.push(x[c.pushed..end.to_u64()])
+        c.pull(mut out, end)
+        if k >= 1500 {
+            for i in 0..16 {
+                let t = (16 * k + i + 1).to_f64() * c.rate - 1.0 - c.latency_samples().to_f64()
+                let diff = out[i].to_f64() - 0.25 * std.f64.sin(w * t)
+                error += diff * diff
+            }
+        }
+    }
+    let snr = 10.0 * std.f64.log10(24000.0 * 0.25 * 0.25 * 0.5 / error)
+    provide { std.sys.Host } { std.sys.Stdio.eprintln("44.1kHz -> 48kHz: 10kHz SNR=$snr dB") }
+    assert snr > 65.0
 }

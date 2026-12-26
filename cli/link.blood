@@ -23,8 +23,8 @@ pub const L_RING: u64 = 4096
 pub const RING_FRAMES: u64 = 16384
 /// 出力ブロックごとの内部の遅れ(µs)。10 秒ぶんが入る長さ。
 pub const L_STATS: u64 = 69632
-pub const STATS: u64 = 16384
-pub const LINK_BYTES: u64 = 200704
+pub const STATS: u64 = 32768
+pub const LINK_BYTES: u64 = L_STATS + STATS * 8
 
 /// マイクの 1 ブロックをリングへ写して公開する。`data` は Float32 の並びで、先頭のチャンネルを取る。
 pub fn mic_block(link: u64, data: u64, channels: u64, frames: u64, host_first: u64, arrive: u64) needs { std.Unsafe, Atom } {

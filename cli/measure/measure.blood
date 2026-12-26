@@ -5,15 +5,15 @@ namespace koe.measure;
 const M_COUNT: u64 = 0
 const M_BAD: u64 = 8
 const M_STATS: u64 = 64
-const M_SLOTS: u64 = 16384
-const M_BYTES: u64 = 131136
+const M_SLOTS: u64 = 32768
+const M_BYTES: u64 = M_STATS + M_SLOTS * 8
 
 const USAGE: str = """
-    使い方:
-      koe-measure list          装置の一覧、既定の入力、koe が選ぶマイク、申告値
-      koe-measure internal      koe と同じ経路を 12 秒回し、内部の遅れを出す(マイクの許可を求められる)
-      koe-measure mark          Koe の出力へ印を書き続ける(Ctrl-C まで)
-      koe-measure read <frames> mark の実行中に Koe の入力を読み、届くまでの時間を出す
+    Usage
+      koe-measure list          Show devices and reported latency
+      koe-measure internal      Measure internal latency for 12 seconds
+      koe-measure mark          Write timing markers until Ctrl-C
+      koe-measure read <frames> Measure marker latency while mark runs
     """
 
 /// 出力の時刻 `t` の印。乱数列だが、読み手が同じ時刻から作り直せる。
@@ -96,7 +96,7 @@ priv fn samples_ms(n: u64, rate: f64) -> str {
 priv fn report(label: str, device: koe.Device, input: bool) needs { koe.Audio, std.sys.Stdio } {
     let r = koe.Audio.reported(device.id, input)
     let rate = koe.Audio.sample_rate(device.id)
-    say("$label ${device.name}: 申告値 latency=${r.latency} safety=${r.safety} stream=${r.stream} サンプル(${rate.to_u64()}Hz)、合計 ${samples_ms((r.latency + r.safety + r.stream).to_u64(), rate)}ms")
+    say("$label ${device.name}: reported latency=${r.latency} safety=${r.safety} stream=${r.stream} samples (${rate.to_u64()}Hz), total ${samples_ms((r.latency + r.safety + r.stream).to_u64(), rate)}ms")
 }
 
 priv fn list() needs { koe.Audio, std.sys.Stdio } {
@@ -104,19 +104,19 @@ priv fn list() needs { koe.Audio, std.sys.Stdio } {
     let default_input = koe.Audio.default_input()
     for d in devices {
         let (lo, hi) = koe.Audio.buffer_range(d.id)
-        let mark = if d.id == default_input { " [既定の入力]" } else { "" }
+        let mark = if d.id == default_input { " [default input]" } else { "" }
         say("${d.id} ${d.name} uid=${d.uid} transport=${fourcc(d.transport)} in=${d.inputs} out=${d.outputs} rate=${koe.Audio.sample_rate(d.id).to_u64()} buffer=${koe.Audio.buffer_frames(d.id)}($lo..$hi)$mark")
     }
     if koe.pick_input(devices, default_input) is .Some(i) {
-        say("koe が選ぶマイク: ${devices[i].name}")
-        report("入力", devices[i], true)
+        say("Selected microphone: ${devices[i].name}")
+        report("Input", devices[i], true)
     } else {
-        say("koe が選ぶマイク: なし")
+        say("Selected microphone: none")
     }
     if koe.find_koe(devices) is .Some(k) {
-        report("出力", devices[k], false)
+        report("Output", devices[k], false)
     } else {
-        say("Koe: なし")
+        say("Koe: none")
     }
 }
 
@@ -138,7 +138,7 @@ priv fn internal() -> u8 needs { std.Unsafe, koe.Libc, koe.Heap, koe.Atom, koe.B
         }
     }
     if !attach.runner {
-        say("koe が動いている間は測れません。先に止めてください。")
+        say("Stop Koe before measuring.")
         return 1
     }
     let link = koe.Libc.calloc(1, koe.LINK_BYTES)
@@ -147,7 +147,7 @@ priv fn internal() -> u8 needs { std.Unsafe, koe.Libc, koe.Heap, koe.Atom, koe.B
     sup.watch()
     let state = sup.tick()
     if !sup.running {
-        say(if state == .NoKoe { "仮想デバイス Koe が入っていません。" } else { "使えるマイクがありません。" })
+        say(if state == .NoKoe { "Koe driver missing." } else { "No microphone available." })
         return 1
     }
     for _ in 0..20 {
@@ -161,20 +161,20 @@ priv fn internal() -> u8 needs { std.Unsafe, koe.Libc, koe.Heap, koe.Atom, koe.B
     }
     let l = koe.latency(link, koe.Atom.load(link + koe.L_STAT_COUNT) - start)
     if l.count == 0 {
-        say("未測定: マイクの音が届いていません。")
+        say("No microphone signal.")
     } else {
         let devices = koe.Audio.devices()
         // dsp の遅れは時間で決まっていて、マイクの標本化周波数が違っても変わらない。
-        let conversion = dsp.DELAY.to_f64() / 48.0
+        let conversion = dsp.scaled(dsp.DELAY, sup.rate.to_f64() / 48000.0).to_f64() * 1000.0 / sup.rate.to_f64()
         let mic = koe.Atom.load(link + koe.L_MIC_FRAMES).to_f64() / sup.rate.to_f64() * 1000.0
         let out = koe.Atom.load(link + koe.L_OUT_FRAMES).to_f64() / 48.0
-        say("入力: ${sup.name}(${sup.rate}Hz)")
-        say("内部の遅れ(10 秒、${l.count} ブロック): 中央値 ${koe.ms(l.median_ms)}ms / 95% ${koe.ms(l.p95_ms)}ms / 最大 ${koe.ms(l.max_ms)}ms")
-        say("内訳(中央値に対して): 変換 ${koe.ms(conversion)}ms、マイクのバッファ ${koe.ms(mic)}ms、出力のバッファ ${koe.ms(out)}ms、余裕(装置の safety offset を含む) ${koe.ms(std.f64.max(l.median_ms - conversion - mic - out, 0.0))}ms")
-        say("途切れ: ${koe.Atom.load(link + koe.L_UNDERRUNS)} ブロック、無音に落ちた回数: ${koe.Atom.load(link + koe.L_MUTES)}、overload: ${koe.Atom.load(link + koe.L_OVERLOADS)}")
+        say("Input: ${sup.name}(${sup.rate}Hz)")
+        say("Internal latency (10 s, ${l.count} blocks): median ${koe.ms(l.median_ms)}ms / 95% ${koe.ms(l.p95_ms)}ms / max ${koe.ms(l.max_ms)}ms")
+        say("Median breakdown: DSP ${koe.ms(conversion)}ms, input buffer ${koe.ms(mic)}ms, output buffer ${koe.ms(out)}ms, margin including safety offset ${koe.ms(std.f64.max(l.median_ms - conversion - mic - out, 0.0))}ms")
+        say("Underruns: ${koe.Atom.load(link + koe.L_UNDERRUNS)} blocks, mutes: ${koe.Atom.load(link + koe.L_MUTES)}, overloads: ${koe.Atom.load(link + koe.L_OVERLOADS)}")
         for d in devices {
-            if d.id == sup.run.mic { report("入力", d, true) }
-            if d.id == sup.run.out { report("出力", d, false) }
+            if d.id == sup.run.mic { report("Input", d, true) }
+            if d.id == sup.run.out { report("Output", d, false) }
         }
     }
     sup.stop()
@@ -185,7 +185,7 @@ priv fn internal() -> u8 needs { std.Unsafe, koe.Libc, koe.Heap, koe.Atom, koe.B
 priv fn loopback(frames: u32) -> u8 needs { std.Unsafe, koe.Libc, koe.Atom, koe.Ca, Procs, koe.Audio, std.sys.Stdio, std.sys.Signals } {
     let devices = koe.Audio.devices()
     let .Some(k) = koe.find_koe(devices) else {
-        say("仮想デバイス Koe が入っていません。")
+        say("Koe driver missing.")
         return 1
     }
     let device = devices[k].id
@@ -193,18 +193,18 @@ priv fn loopback(frames: u32) -> u8 needs { std.Unsafe, koe.Libc, koe.Atom, koe.
     let id_at = koe.Libc.calloc(1, 8)
     let proc = if frames == 0 { Procs.write().raw() } else { Procs.read().raw() }
     if koe.Ca.create_proc(device, proc, state, id_at) != 0 {
-        say("IOProc を作れません。")
+        say("Cannot create IOProc.")
         return 1
     }
     let id = koe.rd64(id_at)
     let before = koe.Audio.buffer_frames(device)
     koe.Audio.set_buffer_frames(device, if frames == 0 { 32 } else { frames })
     if koe.Ca.device_start(device, id) != 0 {
-        say("始められません。")
+        say("Cannot start audio.")
         return 1
     }
     if frames == 0 {
-        say("印を書いています。Ctrl-C で終わります。")
+        say("Writing markers · Ctrl-C to stop")
         let watcher = try {
             std.sys.Signals.open([.Int, .Term, .Hup])?
         } catch {
@@ -238,10 +238,10 @@ priv fn loopback(frames: u32) -> u8 needs { std.Unsafe, koe.Libc, koe.Atom, koe.
         }
         us.sort()
         if n == 0 {
-            say("未測定: 印が届きません(mark は実行中ですか)。印の無いブロック ${koe.Atom.load(state + M_BAD)}")
+            say("No markers detected. Start mark first. Unmarked blocks: ${koe.Atom.load(state + M_BAD)}")
         } else {
-            say("$frames フレームで読む: 出力の時刻から届くまで 中央値 ${koe.ms(us[n / 2].to_f64() / 1000.0)}ms / 95% ${koe.ms(us[(n * 95) / 100].to_f64() / 1000.0)}ms / 最大 ${koe.ms(us[n - 1].to_f64() / 1000.0)}ms(${n} ブロック、印の無いブロック ${koe.Atom.load(state + M_BAD)})")
-            say("アプリが読むまでの遅れは、この値に内部の遅れを足したものです。")
+            say("$frames frames: delivery latency, median ${koe.ms(us[n / 2].to_f64() / 1000.0)}ms / 95% ${koe.ms(us[(n * 95) / 100].to_f64() / 1000.0)}ms / max ${koe.ms(us[n - 1].to_f64() / 1000.0)}ms(${n} blocks, unmarked: ${koe.Atom.load(state + M_BAD)})")
+            say("Add internal latency for total delivery time.")
         }
     }
     0

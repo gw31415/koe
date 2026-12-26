@@ -20,10 +20,10 @@ priv fn semitones(flag: str, text: str) -> f32 fails { BadArgs } {
     let v = try {
         std.num.parse_f64(text)?
     } catch {
-        std.Malformed { .. } => fail BadArgs { line: "$flag は数ではありません: $text" }
+        std.Malformed { .. } => fail BadArgs { line: "$flag expects a number, got $text" }
     }
-    if v.is_nan() { fail BadArgs { line: "$flag は数ではありません: $text" } }
-    if v < -12.0 || v > 12.0 { fail BadArgs { line: "$flag は -12 から +12 までです: $text" } }
+    if v.is_nan() { fail BadArgs { line: "$flag expects a number, got $text" } }
+    if v < -12.0 || v > 12.0 { fail BadArgs { line: "$flag must be between -12 and +12, got $text" } }
     v.to_f32()
 }
 
@@ -37,8 +37,8 @@ pub fn parse_args(a: [str]) -> Args fails { BadArgs } {
             i += 1
             continue
         }
-        if flag != "--pitch" && flag != "--formant" { fail BadArgs { line: "知らない引数です: $flag(--help で使い方)" } }
-        if i + 1 >= a.len() { fail BadArgs { line: "$flag に値がありません" } }
+        if flag != "--pitch" && flag != "--formant" { fail BadArgs { line: "Unknown argument: $flag (see --help)" } }
+        if i + 1 >= a.len() { fail BadArgs { line: "$flag needs a value" } }
         let value = semitones(flag, a[i + 1])?
         if flag == "--pitch" {
             out.pitch = .Some(value)
@@ -72,7 +72,7 @@ pub fn signed(v: f32) -> str {
 pub fn values_line(control: u64) -> str needs { Atom } {
     let p = std.f32.from_bits(Atom.load(control).to_u32())
     let f = std.f32.from_bits(Atom.load(control + 8).to_u32())
-    "ピッチ ${signed(p)} / フォルマント ${signed(f)}(半音)"
+    "Pitch  ${signed(p)} st  ·  Formant  ${signed(f)} st"
 }
 
 priv const LOCK_EXCLUSIVE: i32 = 2
@@ -108,21 +108,25 @@ priv fn open_file(path: str) -> i32 needs { Libc } fails { ControlFailed } {
         let c = try {
             std.ffi.CStr.from_str(path)?
         } catch {
-            std.Malformed { .. } => fail ControlFailed { line: "状態を置く場所の名前が不正です" }
+            std.Malformed { .. } => fail ControlFailed { line: "Invalid state path" }
         }
         let fd = Libc.open(c)
-        if fd < 0 { fail ControlFailed { line: "状態ファイルを開けません: $path" } }
+        if fd < 0 { fail ControlFailed { line: "Cannot open state file: $path" } }
         fd
     }
 }
 
 pub fn attach(dir: str, args: Args) -> Attach needs { Libc, Atom } fails { ControlFailed } {
-    if dir == "" { fail ControlFailed { line: "一時ディレクトリが分かりません" } }
+    attach_configured(dir, args, false)?
+}
+
+priv fn attach_configured(dir: str, args: Args, config: bool) -> Attach needs { Libc, Atom } fails { ControlFailed } {
+    if dir == "" { fail ControlFailed { line: "Cannot locate temporary directory" } }
     provide { std.mem.Arena } {
         let c = try {
             std.ffi.CStr.from_str(dir)?
         } catch {
-            std.Malformed { .. } => fail ControlFailed { line: "状態を置く場所の名前が不正です" }
+            std.Malformed { .. } => fail ControlFailed { line: "Invalid state path" }
         }
         // 既にあれば失敗するだけ。開けないかどうかは次で分かる。
         let _ = Libc.mkdir(c, 448)
@@ -135,15 +139,19 @@ pub fn attach(dir: str, args: Args) -> Attach needs { Libc, Atom } fails { Contr
     let runner = Libc.flock(fd, LOCK_EXCLUSIVE | LOCK_NOW) == 0
     if runner { let _ = Libc.ftruncate(fd, 16) }
     let control = Libc.mmap(0, CONTROL_BYTES, 3, 1, fd, 0)
-    if control == 0xFFFF_FFFF_FFFF_FFFF { fail ControlFailed { line: "状態ファイルを共有できません" } }
+    if control == 0xFFFF_FFFF_FFFF_FFFF { fail ControlFailed { line: "Cannot map state file" } }
+    if runner && config && Libc.defaults(control) != 0 {
+        let _ = Libc.close(fd)
+        fail ControlFailed { line: "Cannot read koe/config.toml. Use pitch and formant numbers from -12 to +12." }
+    }
     if args.pitch is .Some(p) {
         Atom.store(control, std.f32.to_bits(p).to_u64())
-    } else if runner {
+    } else if runner && !config {
         Atom.store(control, 0)
     }
     if args.formant is .Some(f) {
         Atom.store(control + 8, std.f32.to_bits(f).to_u64())
-    } else if runner {
+    } else if runner && !config {
         Atom.store(control + 8, 0)
     }
     Attach { runner, control, fd }

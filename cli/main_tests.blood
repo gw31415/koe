@@ -25,7 +25,7 @@ priv fn count(text: str, part: str) -> u64 {
     n
 }
 
-const HEAD: str = "入力: 内蔵マイク\n出力: Koe\nピッチ +4 / フォルマント +2(半音)\n"
+const HEAD: str = "Input  内蔵マイク\nOutput  Koe\nPitch  +4 st  ·  Formant  +2 st\n"
 
 /// 繋ぎ直しを 2 回はさんで、3 回目の接続で止める(5 秒ぶん)。
 priv fn session(world: u64, heard: u64, declared: u64) -> str needs { std.Unsafe, Libc, Atom, Boot } {
@@ -49,7 +49,7 @@ test "起動の文は遅れを 2 つに分け、全部 0 なら許可の案内�
     provide { std.Unsafe } { provide { Libc, Atom, Boot } {
         let out = session(new_world(), 0, 2399)
         // (50 + 2399) / 48000 = 51.0ms
-        assert out.starts_with("${HEAD}遅れ: koe 6.7ms(実測) + マイク自体 51.0ms(装置の申告)\n${SLOW_MIC}\n")
+        assert out.starts_with("${HEAD}Latency  6.7 ms  ·  Mic  51.0 ms reported\n${SLOW_MIC}\n")
         assert count(out, SILENT) == 1
     } }
 }
@@ -57,7 +57,7 @@ test "起動の文は遅れを 2 つに分け、全部 0 なら許可の案内�
 test "音が届いていて申告が短ければ、案内も注意も出さない" {
     provide { std.Unsafe } { provide { Libc, Atom, Boot } {
         let out = session(new_world(), 1, 0)
-        assert out.starts_with("${HEAD}遅れ: koe 6.7ms(実測) + マイク自体 1.0ms(装置の申告)\n${HEAD}")
+        assert out.starts_with("${HEAD}Latency  6.7 ms  ·  Mic  1.0 ms reported\n${HEAD}")
         assert count(out, SILENT) == 0 && count(out, SLOW_MIC) == 0
     } }
 }
@@ -66,8 +66,8 @@ test "遅れの行" {
     let measured = Latency { count: 94, median_ms: 6.662, p95_ms: 7.0, max_ms: 7.0 }
     let silent = Latency { count: 0, median_ms: 0.0, p95_ms: 0.0, max_ms: 0.0 }
     assert report_line(14, measured, 51.02) is .None
-    assert (report_line(15, measured, 10.0) ?? "") == "遅れ: koe 6.7ms(実測) + マイク自体 10.0ms(装置の申告)"
-    assert (report_line(15, measured, 10.1) ?? "") == "遅れ: koe 6.7ms(実測) + マイク自体 10.1ms(装置の申告)\n${SLOW_MIC}"
+    assert (report_line(15, measured, 10.0) ?? "") == "Latency  6.7 ms  ·  Mic  10.0 ms reported"
+    assert (report_line(15, measured, 10.1) ?? "") == "Latency  6.7 ms  ·  Mic  10.1 ms reported\n${SLOW_MIC}"
     assert report_line(15, silent, 1.0) is .None
-    assert (report_line(18, silent, 1.0) ?? "") == "遅れ: koe 未測定 + マイク自体 1.0ms(装置の申告)"
+    assert (report_line(18, silent, 1.0) ?? "") == "Latency  unavailable  ·  Mic  1.0 ms reported"
 }

@@ -1,19 +1,18 @@
 namespace koe;
 
 const HELP: str = """
-    koe: マイクの声を変えて、仮想デバイス Koe へ流します。
+    Koe  ·  Real-time voice changer
 
-      koe [--pitch 半音] [--formant 半音]
+    koe [--pitch N] [--formant N]
 
-    値は -12 から +12(小数も可)。省いた方は 0 です。Ctrl-C で終わります。
-    動いている間に同じ形で打つと値だけが変わり、省いた方は今のままです。
+    Set semitones from -12 to +12. Overrides last for this session.
+    Run again to adjust live or omit both flags to show the current mix.
+    Press Ctrl-C to stop.
     """
 
-const NO_KOE: str = "仮想デバイス Koe が入っていません。入れ方は ~/ghq/github.com/gw31415/koe/README.md の「入れ方」にあります。"
-
-const SILENT: str = "マイクの音が届いていません。システム設定 > プライバシーとセキュリティ > マイク で、このターミナルを許可してください。"
-
-const SLOW_MIC: str = "このマイクは装置の中の処理で遅れます。有線や USB のマイクだと短くなることがあります。"
+const NO_KOE: str = "Koe driver missing. Open Koe.app to install it."
+const SILENT: str = "No signal. Check microphone access in System Settings → Privacy & Security."
+const SLOW_MIC: str = "For lower latency, try a wired or USB microphone."
 
 const SLOW_MIC_MS: f64 = 10.0
 const SILENT_TICKS: u64 = 30
@@ -42,7 +41,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Signals } {
     provide { std.Unsafe } {
         provide { Libc, Heap, Atom } {
             let attach = try {
-                attach(state_dir(), args)?
+                attach_configured(state_dir(), args, true)?
             } catch {
                 ControlFailed { line } => {
                     std.sys.Stdio.eprintln("koe: $line")
@@ -67,13 +66,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Signals } {
 /// koe の分だけを出すと、装置の中で遅れるマイクで実際より短く見える。
 priv fn report_line(ticks: u64, l: Latency, mic_ms: f64) -> Option<str> {
     let ours = if ticks >= REPORT_TICKS && l.count >= REPORT_BLOCKS {
-        "${ms1(l.median_ms)}ms(実測)"
+        "${ms1(l.median_ms)} ms"
     } else if ticks >= REPORT_GIVE_UP {
-        "未測定"
+        "unavailable"
     } else {
         return .None
     }
-    let line = "遅れ: koe $ours + マイク自体 ${ms1(mic_ms)}ms(装置の申告)"
+    let line = "Latency  $ours  ·  Mic  ${ms1(mic_ms)} ms reported"
     .Some(if mic_ms > SLOW_MIC_MS { "$line\n$SLOW_MIC" } else { line })
 }
 
@@ -102,7 +101,7 @@ pub fn serve(control: u64) -> u8 needs { std.Unsafe, Libc, Atom, Boot, Audio, st
     } catch {
         std.sys.IoError { .. } => {
             sup.stop()
-            std.sys.Stdio.eprintln("koe: 終了の合図を受け取る準備ができません")
+            std.sys.Stdio.eprintln("koe: Cannot register signal handler")
             return 1
         }
     }
@@ -124,14 +123,14 @@ pub fn serve(control: u64) -> u8 needs { std.Unsafe, Libc, Atom, Boot, Audio, st
             state = sup.tick()
         }
         if state == .Started {
-            say("入力: ${sup.name}")
-            say("出力: Koe")
+            say("Input  ${sup.name}")
+            say("Output  Koe")
             say("${values_line(control)}")
             since = 0
             reported = false
             mic_ms = sup.declared_ms()
         } else if state != .Running && state != shown {
-            say(if state == .NoKoe { "Koe が見えなくなりました。戻るのを待っています。" } else { "使えるマイクを待っています。" })
+            say(if state == .NoKoe { "Waiting for Koe…" } else { "Waiting for a microphone…" })
         }
         shown = state
         if sup.running && !reported {

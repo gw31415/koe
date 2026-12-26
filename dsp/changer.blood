@@ -1,11 +1,11 @@
 namespace dsp
 
-/// 入力の遅れ。3ms(48kHz)を超えないのが合格条件の上限。
+/// 入力の遅れ。2.5ms。うち 32 サンプルは声門マークの確定に使う。
 /// 下の長さはどれも 48kHz のときのサンプル数で、別の標本化周波数では時間が同じになるよう伸び縮みさせる。
-pub const DELAY: u64 = 144
-/// マークの前に取る長さ(2ms)。マークは声門パルスの少し後ろに付くので、短いとパルスが立ち上がりで
+pub const DELAY: u64 = 120
+/// マークの前に取る長さ。マークは声門パルスの少し後ろに付くので、短いとパルスが立ち上がりで
 /// 削れて次のパルスが下げ側に混ざり、包絡の谷が埋まる。
-const PRE: u64 = 96
+const PRE: u64 = 88
 /// のりしろ。短いと低い成分が高い帯域へ漏れる。
 const RAMP: u64 = 80
 /// 無声の粒の間隔(3.5ms)。
@@ -27,18 +27,20 @@ const FORMANT_DOWN_GAIN: f64 = -0.3
 
 @repr(C) @derive(Copy)
 pub struct Grain {
-    pub on: bool
     pub onset: f64
     pub s: f64
     pub a: f64
     pub speed: f64
+    pub band: Band
     pub fall: f64
     pub gain: f32
+    pub on: bool
     /// 次の粒の立ち上がりで下げ始めるか(のりしろの和を 1 にする)。
     pub cut: bool
     pub voiced: bool
-    /// 下げにかける長さ。
-    pub down: f64
+    /// 立ち上がりと下げにかける長さ。
+    pub up: f32
+    pub down: f32
 }
 
 /// 固定長の配列だけで作る。C のコールバックの clientData としてそのまま `mut` で受け取れるようにするため。
@@ -52,6 +54,7 @@ pub struct Changer {
     pub unvoiced_hop: f64
     pub ring: [f32; 16384]
     pub pushed: u64
+    pub kernel: Kernel
     pub ana: Analysis
     pub grains: [Grain; 16]
     pub newest: u64
@@ -77,7 +80,10 @@ pub fn Changer.new(sample_rate: u32) -> Changer requires sample_rate >= 8000 && 
     for i in 0..=ramp_len {
         ramp[i] = (0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / ramp_len.to_f64())).to_f32()
     }
-    let empty = Grain { on: false, onset: 0.0, s: 0.0, a: 0.0, speed: 1.0, fall: NEVER, gain: 1.0, cut: false, voiced: false, down: 1.0 }
+    let empty = Grain {
+        on: false, onset: 0.0, s: 0.0, a: 0.0, speed: 1.0, band: Band.new(rate),
+        up: 1.0, fall: NEVER, gain: 1.0, cut: false, voiced: false, down: 1.0,
+    }
     let delay = scaled(DELAY, rate)
     let pre = scaled(PRE, rate)
     Changer {
@@ -88,10 +94,12 @@ pub fn Changer.new(sample_rate: u32) -> Changer requires sample_rate >= 8000 && 
         unvoiced_hop: UNVOICED_HOP * rate,
         ring: [0.0; 16384],
         pushed: 0,
-        ana: Analysis.new(rate, delay - pre - 2),
+        kernel: Kernel.new(),
+        ana: Analysis.new(rate, delay - pre),
         grains: [empty; 16],
         newest: 0,
-        s_last: 0.0,
+        // 最初の粒も入力の先頭を読むときには立ち上がりきっているようにする。
+        s_last: delay.to_f64() - UNVOICED_HOP * rate,
         used_mark: 0,
         pitch: 1.0,
         formant: 1.0,
@@ -157,18 +165,20 @@ priv fn Changer.render(mut c: Changer, pos: f64) -> f32 {
         c.ana.step(c.ring)
     }
     c.schedule(pos)
-    let limit = t.to_f64() - 2.0
     let sum: f32 = 0.0
     for k in 0..GRAINS {
         let g = c.grains[k]
         if !g.on { continue }
-        if pos >= g.fall + g.down {
+        if pos >= g.fall + g.down.to_f64() {
             c.grains[k].on = false
             continue
         }
-        let w = c.ramp_at(pos - g.onset) * (1.0 - c.ramp_at((pos - g.fall) * c.ramp_len.to_f64() / g.down))
+        let up = c.ramp_at((pos - g.onset) * c.ramp_len.to_f64() / g.up.to_f64())
+        let down = c.ramp_at((pos - g.fall) * c.ramp_len.to_f64() / g.down.to_f64())
+        let w = up * (1.0 - down)
         let at = g.a + g.speed * (pos - g.s)
-        sum += w * g.gain * read(c.ring, if at < limit { at } else { limit })
+        let limit = t.to_f64() - g.band.radius.to_f64()
+        sum += w * g.gain * c.kernel.read(c.ring, std.f64.min(at, limit), g.band)
     }
     soft_limit(sum)
 }
@@ -180,22 +190,6 @@ priv fn Changer.ramp_at(c: Changer, d: f64) -> f32 {
     let frac = (d - i.to_f64()).to_f32()
     let lo = c.ramp[i]
     lo + (c.ramp[i + 1] - lo) * frac
-}
-
-/// 4 点 Catmull-Rom。整数位置では標本そのものを返す。
-priv fn read(ring: [f32], at: f64) -> f32 {
-    if !(at >= 0.0) { return 0.0 }
-    let i = at.to_u64()
-    let t = (at - i.to_f64()).to_f32()
-    // 先頭を 0 にすると、流し始めに段ができる。まだ書いていない輪の末尾は 0。
-    let ym1 = ring[(i + MASK) & MASK]
-    let y0 = ring[i & MASK]
-    let y1 = ring[(i + 1) & MASK]
-    let y2 = ring[(i + 2) & MASK]
-    let c1 = 0.5 * (y1 - ym1)
-    let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
-    let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1)
-    ((c3 * t + c2) * t + c1) * t + y0
 }
 
 /// 0.95 までは素通し。上は傾き 1 で接続して 1 を超えない。
@@ -267,7 +261,8 @@ priv fn Changer.start_voiced(mut c: Changer, pos: f64, planned: f64) {
     let reach = std.f64.max((period - pre + slack + stretch) / f, c.ramp_len.to_f64())
     let tail = reach + c.ramp_len.to_f64()
     let ahead = if f > 1.0 { (f - 1.0) * tail } else { (1.0 - f) * pre }
-    let bound = s - 2.0 - ahead
+    let band = Band.new(c.rate * f)
+    let bound = s - band.radius.to_f64() - ahead
     let aligned = s - c.delay.to_f64()
     let locked = (p - 1.0).abs() < 0.0001 && (f - 1.0).abs() < 0.0001
     // 両方 0 なら遅らせた入力そのものを読む。マークが遅れた代替の粒でも位相がずれない。
@@ -277,7 +272,12 @@ priv fn Changer.start_voiced(mut c: Changer, pos: f64, planned: f64) {
     // 恒等では次の粒ののりしろと相補でないといけないので、長く下げるのは離れたときだけ。
     let short = c.ramp_len.to_f64()
     let down = if off < 0.05 { short } else { std.f64.max(short, std.f64.min(FALL * period / f, reach)) }
-    c.add(Grain { on: true, onset: std.f64.max(pos - 1.0, s - pre), s, a, speed: f, fall: s + reach + short - down, gain, cut: p <= f * 1.0001, voiced: true, down })
+    // 高い声では次の粒までに立ち上がりきる長さにする。マーク探索の揺れ(±15%)も見込む。
+    let up = std.f64.min(short, 0.85 * period / p)
+    c.add(Grain {
+        on: true, onset: std.f64.max(pos - 1.0, s - pre), s, a, speed: f, band,
+        up: up.to_f32(), fall: s + reach + short - down, gain, cut: p <= f * 1.0001, voiced: true, down: down.to_f32(),
+    })
 }
 
 priv fn Changer.start_unvoiced(mut c: Changer, pos: f64, planned: f64) {
@@ -287,8 +287,13 @@ priv fn Changer.start_unvoiced(mut c: Changer, pos: f64, planned: f64) {
     let f = c.formant.to_f64()
     let tail = 1.3 * hop + c.ramp_len.to_f64()
     let ahead = if f > 1.0 { (f - 1.0) * tail } else { (1.0 - f) * pre }
-    let a = std.f64.min(s - c.delay.to_f64(), s - 2.0 - ahead)
-    c.add(Grain { on: true, onset: std.f64.max(pos - 1.0, s - pre), s, a, speed: f, fall: s + 1.3 * hop - pre, gain: 1.0, cut: true, voiced: false, down: c.ramp_len.to_f64() })
+    let band = Band.new(c.rate * f)
+    let a = std.f64.min(s - c.delay.to_f64(), s - band.radius.to_f64() - ahead)
+    c.add(Grain {
+        on: true, onset: std.f64.max(pos - 1.0, s - pre), s, a, speed: f, band,
+        up: c.ramp_len.to_f32(), fall: s + 1.3 * hop - pre, gain: 1.0,
+        cut: true, voiced: false, down: c.ramp_len.to_f32(),
+    })
 }
 
 priv fn Changer.add(mut c: Changer, next: Grain) {
@@ -296,12 +301,12 @@ priv fn Changer.add(mut c: Changer, next: Grain) {
     let g = next
     // 前の粒が立ち上がりきる前に下げ始めると、のりしろの和が 1 にならない。
     if prev.on && prev.cut {
-        g.onset = std.f64.max(g.onset, prev.onset + c.ramp_len.to_f64())
+        g.onset = std.f64.max(g.onset, prev.onset + prev.up.to_f64())
     }
     // のりしろを相補にする。自然な終わりがずっと先なら重ねたままにする。
     if prev.on && prev.cut && g.onset < prev.fall {
         c.grains[c.newest].fall = g.onset
-        c.grains[c.newest].down = c.ramp_len.to_f64()
+        c.grains[c.newest].down = g.up
     }
     let slot: u64 = (c.newest + 1) % GRAINS
     for k in 0..GRAINS {

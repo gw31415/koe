@@ -116,11 +116,11 @@ priv fn new_supervisor() -> Supervisor needs { std.Unsafe, Libc } {
 priv fn follows_devices(world: u64) needs { Audio, Libc, Boot, Atom, std.Unsafe } {
     let s = new_supervisor()
     s.watch()
-    // 既定が仮想なら内蔵マイク。32 フレームにする。
+    // 既定が仮想なら内蔵マイク。16 フレームにする。
     assert tick(mut s) == .Started
     assert s.run.mic == ID_BUILTIN && s.run.out == ID_KOE
     assert rd64(world + W_MIC_WATCHED) == ID_BUILTIN.to_u64()
-    assert Audio.buffer_frames(ID_BUILTIN) == 32 && Audio.buffer_frames(ID_KOE) == 32
+    assert Audio.buffer_frames(ID_BUILTIN) == 16 && Audio.buffer_frames(ID_KOE) == 16
 
     // 通知が無ければ、装置は読み直さない。
     let reads = rd64(world + W_READS)
@@ -190,18 +190,18 @@ priv fn grows_buffers() needs { Audio, Libc, Boot, Atom, std.Unsafe } {
     // 動き出し直後のぶんは数えない。
     Atom.add(s.link + L_OVERLOADS, 1)
     for _ in 0..15 { let _ = tick(mut s) }
-    assert Audio.buffer_frames(ID_KOE) == 32
+    assert Audio.buffer_frames(ID_KOE) == 16
     Atom.add(s.link + L_OVERLOADS, 1)
     let _ = tick(mut s)
-    assert Audio.buffer_frames(ID_KOE) == 64 && Audio.buffer_frames(ID_BUILTIN) == 64
+    assert Audio.buffer_frames(ID_KOE) == 32 && Audio.buffer_frames(ID_BUILTIN) == 32
     // 1 秒は続けて倍にしない。
     Atom.add(s.link + L_OVERLOADS, 1)
     let _ = tick(mut s)
-    assert Audio.buffer_frames(ID_KOE) == 64
+    assert Audio.buffer_frames(ID_KOE) == 32
     for _ in 0..15 { let _ = tick(mut s) }
     Atom.add(s.link + L_OVERLOADS, 1)
     let _ = tick(mut s)
-    assert Audio.buffer_frames(ID_KOE) == 128
+    assert Audio.buffer_frames(ID_KOE) == 64
     s.stop()
     assert Audio.buffer_frames(ID_KOE) == 512 && Audio.buffer_frames(ID_BUILTIN) == 512
 }

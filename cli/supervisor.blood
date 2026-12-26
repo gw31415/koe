@@ -2,7 +2,7 @@
 namespace koe;
 
 pub const KOE_UID: str = "Koe_UID"
-const MIN_FRAMES: u32 = 32
+const MIN_FRAMES: u32 = 16
 const MAX_FRAMES: u32 = 1024
 /// 主スレッドは 100ms ごとに見る。
 const SETTLE_TICKS: u64 = 10
@@ -29,7 +29,7 @@ pub struct Supervisor {
     pub rate: u32
     pub mic_before: u32
     pub out_before: u32
-    /// 32 フレームの何倍で回すか。間に合わなかったら倍にして、繋ぎ直しても戻さない。
+    /// 最低フレーム数の何倍で回すか。間に合わなかったら倍にして、繋ぎ直しても戻さない。
     pub scale: u32
     pub age: u64
     pub grown_at: u64

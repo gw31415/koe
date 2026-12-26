@@ -14,6 +14,7 @@ pub struct Timebase {
 }
 
 pub extern service Libc {
+    fn defaults(control: u64) -> i32 = "koe_defaults";
     fn calloc(n: u64, size: u64) -> u64 = "calloc";
     fn memset(dst: u64, byte: i32, n: u64) -> u64 = "memset";
     fn now() -> u64 = "mach_absolute_time";

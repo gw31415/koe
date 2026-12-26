@@ -30,7 +30,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.I
     let bytes = std.sys.Fs.read(a[0])?
     let audio = parse_wav(bytes)?
     if audio.rate != 48000 || block == 0 || repeat == 0 {
-        std.sys.Stdio.eprintln("koe-wav: 48000Hz の WAV と 1 以上の block・repeat が要る")
+        std.sys.Stdio.eprintln("koe-wav: Expected a 48000 Hz WAV and positive block and repeat counts.")
         fail Usage {}
     }
     let y: Vec<f32> = Vec.filled(audio.samples.len(), 0.0)

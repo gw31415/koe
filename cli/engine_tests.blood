@@ -17,8 +17,8 @@ struct Plan {
     seconds: f64
     rate: u32 = 48000
     ppm: f64 = 0.0
-    mic_frames: u64 = 32
-    out_frames: u64 = 32
+    mic_frames: u64 = 16
+    out_frames: u64 = 16
     /// コールバックが遅れる最大(ブロック数)。
     jitter: f64 = 0.0
     /// この間はマイクが何も届けない(秒)。
@@ -201,13 +201,24 @@ priv fn check_drift(ppm: f64) needs { std.Unsafe, Libc, Atom, Hal, Procs } {
     assert gap > r.spread_low - 0.1 && gap < r.spread_high + 0.1
 }
 
+test "16 フレームの定常時は波形でも遅れが 4.5ms 以内" {
+    provide { std.Unsafe } { provide { Libc, Atom, Hal, Procs, std.sys.Host } {
+        let r = run(Plan { seconds: 5.0, mic_frames: 16, out_frames: 16, warmup: 3.0 })
+        assert_clean(r)
+        std.sys.Stdio.eprintln("16 frames: median=${r.stat.median_ms}ms, wave=${r.seen}ms")
+        assert r.stat.max_ms < 4.5
+        assert r.seen + r.spread_high < 4.5
+        assert (r.stat.median_ms - r.seen).abs() < 0.01
+    } }
+}
+
 test "マイクの時計が 200ppm 速くても 60 秒途切れない" { provide { std.Unsafe } { provide { Libc, Atom, Hal, Procs } { check_drift(200.0) } } }
 
 test "マイクの時計が 200ppm 遅くても 60 秒途切れない" { provide { std.Unsafe } { provide { Libc, Atom, Hal, Procs } { check_drift(-200.0) } } }
 
 test "コールバックが 1.5 ブロックまで遅れても途切れない" {
     provide { std.Unsafe } { provide { Libc, Atom, Hal, Procs } {
-        for frames in [32u64, 128u64, 512u64] {
+        for frames in [16u64, 32u64, 128u64, 512u64] {
             let r = run(Plan { seconds: 20.0, jitter: 1.5, mic_frames: frames, out_frames: frames })
             assert_clean(r)
         }
@@ -216,16 +227,18 @@ test "コールバックが 1.5 ブロックまで遅れても途切れない" {
 
 test "マイクが止まると無音になり、戻ると遅れを引きずらずに続く" {
     provide { std.Unsafe } { provide { Libc, Atom, Hal, Procs } {
-        let calm = run(Plan { seconds: 6.0 })
-        let r = run(Plan { seconds: 6.0, pause_from: 2.0, pause_to: 2.5, warmup: 2.6 })
-        assert r.heap == 0
-        assert r.mutes == 1
-        // 止まったと分かるまでの 2ms ぶんだけは足りなくなる。
-        assert r.underruns <= 4
-        assert r.paused_peak == 0.0
-        assert r.jump < 1.5 * SLOPE
-        assert r.quietest > 0.25
-        assert r.stat.median_ms < calm.stat.median_ms + 2.5
+        for frames in [16u64, 32u64] {
+            let calm = run(Plan { mic_frames: frames, out_frames: frames, seconds: 6.0 })
+            let r = run(Plan { mic_frames: frames, out_frames: frames, seconds: 6.0, pause_from: 2.0, pause_to: 2.5, warmup: 2.6 })
+            assert r.heap == 0
+            assert r.mutes == 1
+            // 止まったと分かるまでの 2ms ぶんだけは足りなくなる。
+            assert r.underruns <= 96 / frames + 1
+            assert r.paused_peak == 0.0
+            assert r.jump < 1.5 * SLOPE
+            assert r.quietest > 0.25
+            assert r.stat.median_ms < calm.stat.median_ms + 2.5
+        }
     } }
 }
 
