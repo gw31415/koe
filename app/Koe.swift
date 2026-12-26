@@ -18,18 +18,15 @@ struct Panel: View {
     @State private var saved = false
 
     var body: some View {
-        HStack(spacing: 38) {
+        HStack(spacing: 28) {
             Dial(title: "Pitch", value: engine.pitch, tint: Color(red: 0.20, green: 0.53, blue: 0.99)) { engine.set(0, $0) }
             Dial(title: "Formant", value: engine.formant, tint: Color(red: 0.57, green: 0.39, blue: 0.95)) { engine.set(1, $0) }
         }
-        .padding(.horizontal, 36).padding(.vertical, 26)
+        .padding(.horizontal, 28)
+        .padding(.top, 20)
+        .padding(.bottom, 22)
+        .navigationSubtitle(engine.connected ? "Live" : "Offline")
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                HStack(spacing: 6) {
-                    Circle().fill(engine.connected ? Color.green : Color.secondary).frame(width: 7, height: 7)
-                    Text(engine.connected ? "Live" : "Offline").font(.callout).foregroundStyle(.secondary)
-                }
-            }
             ToolbarItemGroup {
                 Button("Reload", systemImage: "arrow.clockwise", action: engine.reload)
                     .keyboardShortcut("r").help("Reload config.toml")
@@ -77,7 +74,7 @@ struct Dial: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             Text(title).font(.headline)
             ZStack {
                 ForEach(-12...12, id: \.self) { i in
@@ -104,8 +101,9 @@ struct Dial: View {
             }.onEnded { _ in origin = nil })
             .onTapGesture(count: 2) { change(0) }
             .help("Drag up or down · Double-click to reset")
+            .padding(.bottom, -18)
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(label).font(.system(size: 23, weight: .medium, design: .rounded)).monospacedDigit()
+                Text(label).font(.system(size: 20, weight: .medium, design: .rounded)).monospacedDigit()
                 Text("st").foregroundStyle(.secondary)
             }
         }

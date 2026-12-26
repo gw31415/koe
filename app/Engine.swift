@@ -18,6 +18,16 @@ final class Engine {
     private var pending = Set<Int>()
     static let driver = "/Library/Audio/Plug-Ins/HAL/Koe.driver"
 
+    init() {
+        // Show saved values even when the driver or microphone is unavailable.
+        // Attaching to a running CLI takes precedence without writing to it.
+        var settings = KoeValues()
+        if koe_config_read(&settings) == 0 {
+            pitch = settings.pitch
+            formant = settings.formant
+        }
+    }
+
     var file: URL? {
         var path = [CChar](repeating: 0, count: Int(PATH_MAX))
         guard koe_config_path(&path, path.count) == 0 else { return nil }
@@ -147,7 +157,7 @@ final class Engine {
         // before making it visible to Core Audio. macOS handles authorization.
         let script = """
         set src to quoted form of "\(quoted)"
-        do shell script "set -eu; cd /Library/Audio/Plug-Ins/HAL; test ! -e Koe.driver; tmp=$(/usr/bin/mktemp -d .koe.XXXXXX); trap '/bin/rm -rf $tmp' EXIT; /usr/bin/ditto " & src & " $tmp/Koe.driver; /usr/sbin/chown -Rh root:wheel $tmp/Koe.driver; /bin/chmod -R go-w $tmp/Koe.driver; /usr/bin/codesign --verify --strict -R='anchor apple generic and identifier \\\"dev.amas.koe.driver\\\" and certificate leaf[subject.OU] = \\\"P5X9736J6B\\\"' $tmp/Koe.driver; /bin/mv $tmp/Koe.driver .; /usr/bin/killall coreaudiod" with administrator privileges
+        do shell script ("set -eu; cd /Library/Audio/Plug-Ins/HAL; test ! -e Koe.driver; tmp=$(/usr/bin/mktemp -d .koe.XXXXXX); trap '/bin/rm -rf $tmp' EXIT; /usr/bin/ditto " & src & " $tmp/Koe.driver; /usr/sbin/chown -Rh root:wheel $tmp/Koe.driver; /bin/chmod -R go-w $tmp/Koe.driver; /usr/bin/codesign --verify --strict -R='anchor apple generic and identifier \\\"dev.amas.koe.driver\\\" and certificate leaf[subject.OU] = \\\"P5X9736J6B\\\"' $tmp/Koe.driver; /bin/mv $tmp/Koe.driver .; /usr/bin/killall coreaudiod") with administrator privileges
         """
         var error: NSDictionary?
         guard NSAppleScript(source: script)?.executeAndReturnError(&error) != nil, error == nil else {
