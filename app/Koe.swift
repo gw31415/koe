@@ -1,62 +1,122 @@
 import SwiftUI
+import ServiceManagement
 
 @main
 struct KoeApp: App {
-    @State private var engine = Engine()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
     var body: some Scene {
-        Window("Koe", id: "koe") {
-            Panel(engine: engine)
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in engine.stop() }
+        MenuBarExtra("Koe", systemImage: "waveform") {
+            Panel(engine: delegate.engine)
         }
-        .windowResizability(.contentSize)
-        .commands { CommandGroup(replacing: .newItem) {} }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+// The menu content is transient. Keep audio and CLI synchronization alive
+// from launch through quit, including when the menu has never been opened.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let engine = Engine()
+    private var monitor: Task<Void, Never>?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        engine.start()
+        if engine.needsDriver {
+            let alert = NSAlert()
+            alert.messageText = "Install the Koe audio driver?"
+            alert.informativeText = "Koe needs a virtual microphone. macOS will ask for administrator approval. Audio will stop briefly during installation."
+            alert.addButton(withTitle: "Install…")
+            alert.addButton(withTitle: "Not Now")
+            NSApp.activate()
+            if alert.runModal() == .alertFirstButtonReturn { engine.install() }
+        }
+        monitor = Task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { break }
+                engine.sync()
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        monitor?.cancel()
+        engine.stop()
     }
 }
 
 struct Panel: View {
-    @Bindable var engine: Engine
+    let engine: Engine
     @State private var saved = false
+    @State private var login = SMAppService.mainApp.status
+
+    private func setLogin(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+        } catch {
+            engine.issue = "Could not change login settings. Check System Settings → General → Login Items."
+        }
+        login = SMAppService.mainApp.status
+    }
 
     var body: some View {
-        HStack(spacing: 28) {
-            Dial(title: "Pitch", value: engine.pitch, tint: Color(red: 0.20, green: 0.53, blue: 0.99)) { engine.set(0, $0) }
-            Dial(title: "Formant", value: engine.formant, tint: Color(red: 0.57, green: 0.39, blue: 0.95)) { engine.set(1, $0) }
-        }
-        .padding(.horizontal, 28)
-        .padding(.top, 20)
-        .padding(.bottom, 22)
-        .navigationSubtitle(engine.connected ? "Live" : "Offline")
-        .toolbar {
-            ToolbarItemGroup {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text("Koe").font(.headline)
+                HStack(spacing: 5) {
+                    Circle().fill(engine.connected ? Color.green : Color.secondary).frame(width: 7, height: 7)
+                    Text(engine.connected ? "Live" : "Offline").foregroundStyle(.secondary)
+                }.font(.callout)
+                Spacer()
                 Button("Reload", systemImage: "arrow.clockwise", action: engine.reload)
                     .keyboardShortcut("r").help("Reload config.toml")
                 Button("Save", systemImage: saved ? "checkmark" : "square.and.arrow.down") {
+                    engine.issue = nil
                     engine.save()
-                    if engine.issue == nil { saved = true }
+                    saved = engine.issue == nil
                 }
                 .keyboardShortcut("s").help("Save to \(engine.file?.path ?? "config.toml")")
                 .task(id: saved) {
                     if saved { try? await Task.sleep(for: .seconds(1)); saved = false }
                 }
             }
-        }
-        .task {
-            engine.start()
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(100))
-                if !Task.isCancelled { engine.sync() }
+            .labelStyle(.iconOnly).buttonStyle(.borderless)
+            .padding(.horizontal, 18).frame(height: 44)
+            Divider()
+            if engine.needsDriver {
+                Button("Install Audio Driver…", action: engine.install).padding(.top, 12)
+            } else if engine.needsMicrophone {
+                Button("Allow Microphone in System Settings…") {
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
+                }.padding(.top, 12)
+            }
+            if let issue = engine.issue {
+                HStack {
+                    Text(issue).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Dismiss", systemImage: "xmark") { engine.issue = nil }.labelStyle(.iconOnly)
+                }.padding(.horizontal, 18).padding(.top, 12)
+            }
+            HStack(spacing: 24) {
+                Dial(title: "Pitch", value: engine.pitch, tint: Color(red: 0.20, green: 0.53, blue: 0.99)) { engine.set(0, $0) }
+                Dial(title: "Formant", value: engine.formant, tint: Color(red: 0.57, green: 0.39, blue: 0.95)) { engine.set(1, $0) }
+            }.padding(.vertical, 18)
+            Divider()
+            HStack {
+                Toggle("Launch at Login", isOn: Binding(
+                    get: { login == .enabled || login == .requiresApproval },
+                    set: setLogin
+                )).toggleStyle(.switch).controlSize(.small)
+                Spacer()
+                Button("Quit Koe") { NSApp.terminate(nil) }.keyboardShortcut("q").buttonStyle(.borderless)
+            }.padding(.horizontal, 18).frame(height: 46)
+            if login == .requiresApproval {
+                Button("Approve in Login Items…") { SMAppService.openSystemSettingsLoginItems() }.padding(.bottom, 12)
             }
         }
-        .onDisappear { engine.stop() }
-        .alert("Install the Koe audio driver?", isPresented: $engine.installing) {
-            Button("Install…", action: engine.install)
-            Button("Not Now", role: .cancel) {}
-        } message: {
-            Text("Koe needs a virtual microphone. macOS will ask for administrator approval. Audio will stop briefly during installation.")
-        }
-        .alert("Koe", isPresented: Binding(get: { engine.issue != nil }, set: { if !$0 { engine.issue = nil } })) {
-            Button("OK") { engine.issue = nil }
-        } message: { Text(engine.issue ?? "") }
+        .frame(width: 356)
+        .onAppear { login = SMAppService.mainApp.status; engine.sync() }
     }
 }
 

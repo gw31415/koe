@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import AVFoundation
 import Observation
 import Darwin
@@ -10,7 +10,9 @@ final class Engine {
     private(set) var pitch: Float = 0
     private(set) var formant: Float = 0
     var issue: String?
-    var installing = false
+    var needsDriver = false
+    var needsMicrophone = false
+    private var requesting = false
     var connected = false
     private var process: Process?
     private var mapping: UnsafeMutableRawPointer?
@@ -61,21 +63,21 @@ final class Engine {
 
     func start() {
         guard process == nil, !connected else { return }
-        guard FileManager.default.fileExists(atPath: Self.driver + "/Contents/MacOS/Koe") else {
-            installing = true
-            return
-        }
-        if attach() { return }
+        needsDriver = !FileManager.default.fileExists(atPath: Self.driver + "/Contents/MacOS/Koe")
+        guard !needsDriver, !requesting else { return }
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { _ in
-                Task { @MainActor in self.start() }
+            requesting = true
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                Task { @MainActor in
+                    self.requesting = false
+                    self.needsMicrophone = !granted
+                    if granted { self.start() }
+                }
             }
             return
         }
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-            issue = "Allow microphone access in System Settings → Privacy & Security, then reopen Koe."
-            return
-        }
+        needsMicrophone = AVCaptureDevice.authorizationStatus(for: .audio) != .authorized
+        if attach() || needsMicrophone { return }
         let task = Process()
         task.executableURL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/koe")
         let errors = Pipe()
@@ -125,7 +127,14 @@ final class Engine {
     }
 
     func sync() {
-        guard let mapping else { _ = attach(); return }
+        if needsMicrophone && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            needsMicrophone = false
+            start()
+        }
+        guard let mapping else {
+            _ = attach()
+            return
+        }
         if flock(fd, LOCK_SH | LOCK_NB) == 0 {
             disconnect()
             if process == nil { start() }
@@ -164,6 +173,7 @@ final class Engine {
             issue = "Installation cancelled or unsuccessful. Reopen Koe to try again."
             return
         }
+        needsDriver = false
         Task { try? await Task.sleep(for: .seconds(2)); start() }
     }
 }
