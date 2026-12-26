@@ -560,18 +560,41 @@ static void test_monitor(void) {
         // the simultaneous reader must hear (t-15)-73, including at wrap.
         CHECK(matches(r,t,15,RING-110), "73 samples with concurrent call");
         CHECK(!D->StopIO(drv,DEV,12), "normal client leaves");
-        memcpy(normal,w,sizeof w);
     }
     UInt32 size = 0;
     CHECK(!D->GetPropertyData(drv,DEV,getpid(),&a,0,NULL,8,&size,&data) && size==8, "status");
     CHECK(CFDataGetLength(data)==16 && CFDataGetBytePtr(data)[8]==15 && CFDataGetBytePtr(data)[12]==42, "monitor counters");
     CFRelease(data);
-    CHECK(!io(READ,RING+190,15,r) && !memcmp(normal,r,sizeof r), "missing next block");
-    CHECK(!D->StartIO(drv,DEV,12) && !D->StopIO(drv,DEV,11), "call outlives monitor");
+    // A second client can move the writer ahead by one or more periods.
+    // Read the original 15-frame lead even for a split callback.
+    UInt32 ahead[15];
     fill(w, RING+205, 15);
-    CHECK(!io(WRITE,RING+205,15,w) && !io(READ,RING+190,15,r) &&
+    fill(ahead, RING+220, 15);
+    CHECK(!io(WRITE,RING+205,15,w) && !io(WRITE,RING+220,15,ahead), "write ahead");
+    CHECK(!io(READ,RING+190,15,r) && !memcmp(w,r,sizeof r), "already published lead");
+    CHECK(!io(READ,RING+205,7,r) && !io(READ,RING+212,8,r+7) &&
+          !memcmp(ahead,r,sizeof r), "split read keeps lead");
+    CHECK(!io(READ,RING+220,15,r) && !memcmp(ahead,r,sizeof r), "missing next block");
+    for (int i=0; i<128; ++i) {
+        int t = RING+235+i*15;
+        fill(w,t,15);
+        CHECK(!io(WRITE,t,15,w), "catch up after late write");
+        if (i) {
+            CHECK(!io(READ,t-15,15,r) && matches(r,t-15,15,RING-110),
+                  "no repeated or skipped block after fallback");
+        }
+    }
+    CHECK(!D->GetPropertyData(drv,DEV,getpid(),&a,0,NULL,8,&size,&data) &&
+          !CFDataGetBytePtr(data)[8], "fallback reports no advance");
+    CFRelease(data);
+    CHECK(!D->StartIO(drv,DEV,12) && !D->StopIO(drv,DEV,12), "recorder exits");
+    CHECK(!io(READ,RING+2125,15,r) && !memcmp(w,r,sizeof r), "reacquire lead");
+    memcpy(normal,w,sizeof w);
+    CHECK(!D->StartIO(drv,DEV,12) && !D->StopIO(drv,DEV,11), "call outlives monitor");
+    fill(w, RING+2155, 15);
+    CHECK(!io(WRITE,RING+2155,15,w) && !io(READ,RING+2140,15,r) &&
           !memcmp(normal,r,sizeof r), "last monitor stopped, ordinary timing");
-    CHECK(matches(r,RING+190,15,RING-110), "88 samples without monitor");
+    CHECK(matches(r,RING+2140,15,RING-110), "88 samples without monitor");
     CHECK(!D->StopIO(drv,DEV,12) && !D->RemoveDeviceClient(drv,DEV,&c) &&
           !D->RemoveDeviceClient(drv,DEV,&other), "remove");
     CHECK(!D->AddDeviceClient(drv,DEV,&c), "reuse");

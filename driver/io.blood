@@ -155,7 +155,8 @@ fn write_mix(state: u64, first: i64, frames: u32, buffer: u64) needs { std.Unsaf
             let _ = Sys.copy(active, initial, bytes)
         }
         ProcessorFns.render(ProcessorFns.render_fn().raw(), active, mix, buffer, n)
-        wr64(state + AT_NEXT, (first + n.to_i64()).to_u64())
     }
     transfer(state, true, first, frames, buffer)
+    // Do not advertise the next block until all of its samples are in the ring.
+    if mix != OFF { wr64(state + AT_NEXT, (first + n.to_i64()).to_u64()) }
 }

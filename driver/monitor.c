@@ -13,15 +13,18 @@ typedef struct {
 } Client;
 
 enum { MAX_CLIENTS = 128 };
+#define OFF 0u
+#define ARMED UINT32_MAX
+#define STANDARD (UINT32_MAX - 1u)
 typedef struct {
     os_unfair_lock lock;
-    _Atomic bool direct;
-    _Atomic uint64_t status; // high half = successful blocks, low half = advance
+    _Atomic uint32_t timing; // OFF, ARMED, STANDARD, or the fixed lead in frames
+    _Atomic uint32_t blocks;
     Client clients[MAX_CLIENTS];
 } Monitor;
 
 _Static_assert(sizeof(Monitor) <= 4096 - 512 && ATOMIC_LLONG_LOCK_FREE == 2 &&
-               ATOMIC_BOOL_LOCK_FREE == 2, "monitor layout");
+               ATOMIC_INT_LOCK_FREE == 2, "monitor layout");
 
 // HAL can share one input buffer between clients. Select the timeline
 // once at ReadInput. A call joining or leaving must never alternate the
@@ -35,7 +38,8 @@ static void refresh(Monitor *m) {
             break;
         }
     }
-    atomic_store(&m->direct, direct);
+    if (!direct) atomic_store(&m->timing, OFF);
+    else if (atomic_load(&m->timing) == OFF) atomic_store(&m->timing, ARMED);
 }
 
 void koe_monitor_client(Monitor *m, const AudioServerPlugInClientInfo *info, uint32_t add) {
@@ -62,6 +66,8 @@ void koe_monitor_running(Monitor *m, uint32_t id, uint32_t start, uint32_t runni
         }
     }
     refresh(m);
+    // A larger-period client may have gone away. Re-evaluate on the next read.
+    if (!start && atomic_load(&m->timing) == STANDARD) atomic_store(&m->timing, ARMED);
     os_unfair_lock_unlock(&m->lock);
 }
 
@@ -77,9 +83,9 @@ CFDataRef koe_copy_monitor(Monitor *m, pid_t pid) {
         Client *c = &m->clients[i];
         if (c->pid != pid || !c->requested) continue;
         p.enabled = 1;
-        uint64_t status = atomic_load(&m->status);
-        p.blocks = status >> 32;
-        if (atomic_load(&m->direct)) p.advance = (uint32_t)status;
+        p.blocks = atomic_load(&m->blocks);
+        uint32_t timing = atomic_load(&m->timing);
+        if (timing <= 32768) p.advance = timing;
         break;
     }
     os_unfair_lock_unlock(&m->lock);
@@ -105,14 +111,25 @@ int32_t koe_set_monitor(Monitor *m, pid_t pid, CFTypeRef data) {
     return found ? 0 : -1;
 }
 
-// ReadInput uses the previous WriteMix only if it is the exact next block.
-// One atomic load on the normal path. No locks, allocation or waiting.
+// A 480-frame client sharing a 15-frame monitor can change the ordering
+// and sizes of ReadInput and WriteMix at every 10 ms boundary. Use the
+// same offset even if the writer has already produced *more* than we need.
+// If it actually falls behind, stay on the ordinary timeline until a
+// client leaves. Switching back on the next callback repeats and skips
+// one period every 10 ms. Never wait for an in-flight write on the IO thread.
 uint32_t koe_monitor_advance(Monitor *m, int64_t input, uint64_t end, uint32_t frames) {
-    if (!atomic_load(&m->direct)) return 0;
-    uint32_t advance = frames && frames <= 32768 && end != UINT64_MAX &&
-        input >= -(int64_t)frames && end == (uint64_t)input + 2ULL * frames ? frames : 0;
-    uint32_t count = atomic_load_explicit(&m->status, memory_order_relaxed) >> 32;
-    count += advance != 0;
-    atomic_store_explicit(&m->status, ((uint64_t)count << 32) | advance, memory_order_relaxed);
-    return advance;
+    uint32_t timing = atomic_load(&m->timing);
+    if (timing == OFF || timing == STANDARD || !frames || frames > 32768) return 0;
+    uint32_t lead = timing == ARMED ? frames : timing;
+    uint64_t first = (uint64_t)input + lead;
+    if (input < -(int64_t)lead || end == UINT64_MAX || end < first + frames ||
+        end - first > 65536) {
+        if (timing != ARMED)
+            atomic_compare_exchange_strong(&m->timing, &timing, STANDARD);
+        return 0;
+    }
+    if (timing == ARMED && !atomic_compare_exchange_strong(&m->timing, &timing, lead))
+        return 0;
+    atomic_fetch_add_explicit(&m->blocks, 1, memory_order_relaxed);
+    return lead;
 }
