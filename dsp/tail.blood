@@ -1,0 +1,70 @@
+namespace dsp
+
+/// 合成窓の和が小さい区間だけ、直前の共鳴を波形の似た位置からつなぐ。
+/// 履歴は出力側(常に 48kHz)。補った音は履歴に戻さない。
+const TAIL_THRESHOLD: f32 = 0.5
+const TAIL_MASK: u64 = 1023
+const TAIL_LIMIT: u64 = 480
+const OVERLAP: u64 = 32
+
+@repr(C)
+pub struct Tail {
+    priv history: [f32; 1024]
+    priv next: u64
+    priv lag: u64
+    priv age: u64
+    priv gain: f32
+}
+
+pub fn Tail.new() -> Tail {
+    Tail { history: [0.0; 1024], next: 0, lag: 0, age: 0, gain: 0.0 }
+}
+
+/// 直前の 1ms と正規化相互相関が最も高い区間を探す。
+/// 音量の大きい声門パルスまで戻っても、減衰中の音より大きくしない。
+priv fn Tail.begin(mut t: Tail) {
+    let from = t.next - 48
+    let best: f32 = -2.0
+    for lag in 40..=120 {
+        let score = ncc(t.history, from, lag, 48, TAIL_MASK)
+        if score > best {
+            best = score
+            t.lag = lag
+        }
+    }
+    let recent = energy(t.history, from, 48, TAIL_MASK)
+    let prior = energy(t.history, from - t.lag, 48, TAIL_MASK)
+    let span = t.lag + OVERLAP
+    let loop_power = energy(t.history, t.next - span, span, TAIL_MASK) * 48.0 / span.to_f32()
+    let scale = std.f32.sqrt(recent / (std.f32.max(prior, loop_power) + 1.0e-20))
+    t.gain = 0.65 * std.f32.min(1.0, scale)
+}
+
+pub fn Tail.mix(mut t: Tail, sample: f32, weight: f32, raised: bool) -> f32 {
+    let result = sample
+    if weight >= TAIL_THRESHOLD {
+        t.age = 0
+        t.lag = 0
+    } else if t.next >= 168 && (raised || t.lag != 0) {
+        if t.lag == 0 { t.begin() }
+        // 65Hz の声でも次の立ち上がりまで届く 10ms で打ち切る。参照範囲(最大 480 + 120 + 32)は輪の中に収まる。
+        if t.age < TAIL_LIMIT {
+            let phase = t.age % t.lag
+            let at = t.next - t.age - t.lag + phase
+            let v = t.history[at & TAIL_MASK]
+            if phase >= t.lag - OVERLAP {
+                let x = (phase + OVERLAP - t.lag).to_f32() / OVERLAP.to_f32()
+                v += x * x * (3.0 - 2.0 * x) * (t.history[(at - t.lag) & TAIL_MASK] - v)
+            }
+            let x = 1.0 - weight / TAIL_THRESHOLD
+            let fade = std.f32.min(1.0, (TAIL_LIMIT - t.age).to_f32() / 80.0)
+            let attack = std.f32.min(1.0, t.age.to_f32() / 16.0)
+            result += attack * t.gain * x * x * (3.0 - 2.0 * x) * fade * v
+            t.age += 1
+            t.gain *= 0.995
+        }
+    }
+    t.history[t.next & TAIL_MASK] = sample
+    t.next += 1
+    result
+}

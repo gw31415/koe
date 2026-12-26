@@ -5,6 +5,10 @@ const BASE_F0: f64 = 110.0
 
 /// パルス列を固定の共鳴 3 つに通した声。`alpha` で共鳴だけをまとめて動かせるので正解が分かる。
 priv fn voice(n: u64, f0: f64, alpha: f64) -> Vec<f32> {
+    varying_voice(n, f0, alpha, 0.0)
+}
+
+priv fn varying_voice(n: u64, f0: f64, alpha: f64, depth: f64) -> Vec<f32> {
     let x: Vec<f64> = Vec.filled(n, 0.0)
     let t = 1000.0
     while t < (n - 1).to_f64() {
@@ -12,7 +16,7 @@ priv fn voice(n: u64, f0: f64, alpha: f64) -> Vec<f32> {
         let frac = t - i.to_f64()
         x[i] += 1.0 - frac
         x[i + 1] += frac
-        t += SR / f0
+        t += SR / (f0 + depth * std.f64.sin(std.f64.TAU * 3.0 * t / SR))
     }
     for k in 0..3 {
         let (fc, bw) = formant(k, alpha)
@@ -220,7 +224,7 @@ test "ピッチを変えると F0 は狙いから 1% 以内、共鳴の位置は
 
 test "フォルマントを変えると共鳴は狙いから 4% 以内、F0 は 0.5% 以内 (110Hz)" {
     provide { std.sys.Host } {
-        for st in [-7.0f32, -3.0, 3.0, 7.0] { formant_case(BASE_F0, st) }
+        for st in [-7.0f32, -3.0, 1.5, 3.0, 7.0, 9.0, 12.0] { formant_case(BASE_F0, st) }
     }
 }
 
@@ -453,4 +457,33 @@ test "44.1kHz から 48kHz への変換で 10kHz の波形を保つ" {
     let snr = 10.0 * std.f64.log10(24000.0 * 0.25 * 0.25 * 0.5 / error)
     provide { std.sys.Host } { std.sys.Stdio.eprintln("44.1kHz -> 48kHz: 10kHz SNR=$snr dB") }
     assert snr > 65.0
+}
+
+test "低い母音や声の揺れでフォルマントを上げても、周期の間に無音が入らない" {
+    for (hz, depth) in [(66.0f64, 0.0f64), (85.0, 0.0), (110.0, 0.0), (110.0, 22.0)] {
+        let x = varying_voice(48000, hz, 1.0, depth)
+        for st in [1.5f32, 4.0, 6.0, 9.0, 12.0] {
+            let y = run(x, 0.0, st, 16)
+            let zeros: u64 = 0
+            let quietest = 1.0
+            // 発声が安定した後の 1ms ごとの実効値も測る。微小な値で穴が埋まるだけでは足りない。
+            for k in 100..1000 {
+                let power = 0.0
+                for i in k * 48..k * 48 + 48 {
+                    zeros = if y[i] == 0.0 { zeros + 1 } else { 0 }
+                    assert zeros < 4
+                    power += y[i].to_f64() * y[i].to_f64()
+                }
+                quietest = std.f64.min(quietest, std.f64.sqrt(power / 48.0))
+            }
+            assert quietest > 0.0001
+        }
+    }
+}
+
+test "フォルマント上げの補間は発声が終わった後に残らない" {
+    let x = voice(24000, 85.0, 1.0)
+    for _ in 0..4800 { x.push(0.0) }
+    let y = run(x, 0.0, 12.0, 16)
+    for i in 26400..y.len() { assert y[i] == 0.0 }
 }

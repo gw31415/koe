@@ -137,11 +137,8 @@ priv fn Analysis.estimate(mut a: Analysis, i: u64) {
     }
     // 推定の時刻が間引きの境界と合わないときも、書き終えた値までを使う。
     let lag = a.coarse(a.next / a.stride - 1)
-    if lag == 0 {
-        a.voiced = false
-        return
-    }
-    let (period, r) = a.refine(i, a.stride * lag)
+    // 粗い探索だけが一瞬外れてもマークの鎖を切らない。無音は上の音量判定で即座に落とす。
+    let (period, r) = if lag == 0 { (0.0f32, 0.0f32) } else { a.refine(i, a.stride * lag) }
     let threshold: f32 = if a.voiced { VOICE_OFF } else { VOICE_ON }
     if period == 0.0 || r < threshold {
         // 低い声は 1 回だけ相関が落ちることがあり、そこで切ると鎖が作り直しになる。

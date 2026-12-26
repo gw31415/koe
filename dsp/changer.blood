@@ -54,6 +54,7 @@ pub struct Changer {
     pub unvoiced_hop: f64
     pub ring: [f32; 16384]
     pub pushed: u64
+    pub tail: Tail
     pub kernel: Kernel
     pub ana: Analysis
     pub grains: [Grain; 16]
@@ -94,6 +95,7 @@ pub fn Changer.new(sample_rate: u32) -> Changer requires sample_rate >= 8000 && 
         unvoiced_hop: UNVOICED_HOP * rate,
         ring: [0.0; 16384],
         pushed: 0,
+        tail: Tail.new(),
         kernel: Kernel.new(),
         ana: Analysis.new(rate, delay - pre),
         grains: [empty; 16],
@@ -166,6 +168,7 @@ priv fn Changer.render(mut c: Changer, pos: f64) -> f32 {
     }
     c.schedule(pos)
     let sum: f32 = 0.0
+    let weight: f32 = 0.0
     for k in 0..GRAINS {
         let g = c.grains[k]
         if !g.on { continue }
@@ -176,11 +179,13 @@ priv fn Changer.render(mut c: Changer, pos: f64) -> f32 {
         let up = c.ramp_at((pos - g.onset) * c.ramp_len.to_f64() / g.up.to_f64())
         let down = c.ramp_at((pos - g.fall) * c.ramp_len.to_f64() / g.down.to_f64())
         let w = up * (1.0 - down)
+        weight += w
         let at = g.a + g.speed * (pos - g.s)
         let limit = t.to_f64() - g.band.radius.to_f64()
         sum += w * g.gain * c.kernel.read(c.ring, std.f64.min(at, limit), g.band)
     }
-    soft_limit(sum)
+    let latest = c.grains[c.newest]
+    soft_limit(c.tail.mix(sum, weight, latest.voiced && latest.speed > 1.0))
 }
 
 priv fn Changer.ramp_at(c: Changer, d: f64) -> f32 {
