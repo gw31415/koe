@@ -95,7 +95,7 @@ fn create(type_uuid: u64) -> u64 needs { std.Unsafe, Sys, Cf, Table, ProcessorFn
     if type_uuid == 0u64 { return 0u64 }
     let asked: Uuid = Cf.uuid_bytes(type_uuid)
     if asked.lo != TYPE_LO || asked.hi != TYPE_HI { return 0u64 }
-    let state: u64 = Sys.calloc(1u64, AT_TEMPLATE + 2 * std.mem.size_of<Processor>())
+    let state: u64 = Sys.calloc(1u64, AT_TEMPLATE + 2 * std.mem.size_of<dsp.Processor>())
     if state == 0u64 { return 0u64 }
     ProcessorFns.init(ProcessorFns.init_fn().raw(), state + AT_TEMPLATE)
     fill_table(state + AT_VTABLE)

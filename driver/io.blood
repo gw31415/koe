@@ -95,46 +95,33 @@ pub fn do_io(state: u64, device: u32, operation: u32, frames: u32, cycle: u64, b
 
 const OFF: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
-@repr(C)
-pub struct Processor {
-    pub changer: dsp.Changer
-    pub mix: u64
-    pub scratch: [f32; 256]
-}
-
 // 大きな Changer は初期化時だけ作る。時刻が飛んだときは初期状態を複写する。
 @c_fn("koe_prepare")
-fn prepare(mut p: Processor) {
-    p = Processor { changer: dsp.Changer.new(48000), mix: OFF, scratch: [0.0; 256] }
+fn prepare(mut p: dsp.Processor) {
+    p = dsp.Processor.new()
 }
 
 pub extern service ProcessorFns {
     @indirect fn init(fp: u64, processor: u64);
     @c_symbol("koe_prepare")
-    fn init_fn() -> std.ffi.CFn<fn(mut Processor) -> ()>;
+    fn init_fn() -> std.ffi.CFn<fn(mut dsp.Processor) -> ()>;
     @indirect fn render(fp: u64, processor: u64, mix: u64, buffer: u64, frames: u64);
     @c_symbol("koe_render")
-    fn render_fn() -> std.ffi.CFn<fn(mut Processor, u64, u64, u64) -> ()>;
+    fn render_fn() -> std.ffi.CFn<fn(mut dsp.Processor, u64, u64, u64) -> ()>;
 }
 
 @c_fn("koe_render")
-fn render(mut p: Processor, mix: u64, buffer: u64, frames: u64) {
+fn render(mut p: dsp.Processor, mix: u64, buffer: u64, frames: u64) {
     provide { std.Unsafe } {
-        if p.mix != mix {
-            p.changer.set(std.f32.from_bits(mix.to_u32()), std.f32.from_bits((mix >> 32).to_u32()))
-            p.mix = mix
-        }
         let offset: u64 = 0
         while offset < frames {
             let n = std.num.min(frames - offset, 256)
             let at = buffer + offset * 4
             for i in 0..n {
-                p.scratch[i] = std.f32.from_bits(rd32(at + i * 4))
+                p.scratch[i] = std.ffi.MutPtr.from_raw<f32>(at + i * 4).read()
             }
-            p.changer.push(p.scratch[0..n])
-            let end = p.changer.pushed.to_f64()
-            p.changer.pull(mut p.scratch[0..n], end)
-            for i in 0..n { wr32(at + i * 4, p.scratch[i].to_bits()) }
+            p.render(mix, n)
+            for i in 0..n { std.ffi.MutPtr.from_raw<f32>(at + i * 4).write(p.scratch[i]) }
             offset += n
         }
     }
@@ -148,7 +135,7 @@ fn write_mix(state: u64, first: i64, frames: u32, buffer: u64) needs { std.Unsaf
         wr64(state + AT_NEXT, OFF)
         let _ = Sys.memset(buffer, 0, n * 4)
     } else {
-        let bytes = std.mem.size_of<Processor>()
+        let bytes = std.mem.size_of<dsp.Processor>()
         let initial = state + AT_TEMPLATE
         let active = initial + bytes
         if first < 0 || rd64(state + AT_NEXT) != first.to_u64() {

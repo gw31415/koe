@@ -31,6 +31,7 @@ pub struct Grain {
     pub s: f64
     pub a: f64
     pub low: Harmonics
+    pub correction: f32
     pub pitch: f64
     pub speed: f64
     pub band: Band
@@ -57,6 +58,7 @@ pub struct Changer {
     pub ring: [f32; 16384]
     pub pushed: u64
     pub tail: Tail
+    pub resonance: Resonance
     pub kernel: Kernel
     pub ana: Analysis
     pub grains: [Grain; 16]
@@ -85,7 +87,7 @@ pub fn Changer.new(sample_rate: u32) -> Changer requires sample_rate >= 8000 && 
         ramp[i] = (0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / ramp_len.to_f64())).to_f32()
     }
     let empty = Grain {
-        low: Harmonics.zero(), pitch: 1.0, on: false, onset: 0.0, s: 0.0, a: 0.0, speed: 1.0, band: Band.new(rate),
+        low: Harmonics.zero(), correction: 0.0, pitch: 1.0, on: false, onset: 0.0, s: 0.0, a: 0.0, speed: 1.0, band: Band.new(rate),
         up: 1.0, fall: NEVER, gain: 1.0, cut: false, voiced: false, down: 1.0,
     }
     let delay = scaled(DELAY, rate)
@@ -99,6 +101,7 @@ pub fn Changer.new(sample_rate: u32) -> Changer requires sample_rate >= 8000 && 
         ring: [0.0; 16384],
         pushed: 0,
         tail: Tail.new(),
+        resonance: Resonance.new(),
         kernel: Kernel.new(),
         ana: Analysis.new(rate, delay - pre),
         grains: [empty; 16],
@@ -200,7 +203,8 @@ priv fn Changer.render(mut c: Changer, pos: f64) -> f32 {
         let mix = c.ramp_at((pos - latest.onset) * c.ramp_len.to_f64() / latest.up.to_f64())
         low = before + mix * (low - before)
     }
-    soft_limit(low + c.tail.mix(sum, weight, latest.voiced && latest.speed > 1.0))
+    let rest = c.tail.mix(sum, weight, latest.voiced && latest.speed > 1.0)
+    soft_limit(c.resonance.mix(low, rest, latest.correction))
 }
 
 priv fn Changer.ramp_at(c: Changer, d: f64) -> f32 {
@@ -274,12 +278,22 @@ priv fn Changer.start_voiced(mut c: Changer, pos: f64, planned: f64, on_mark: bo
     let p = c.pitch.to_f64()
     let f = c.formant.to_f64()
     let period = c.ana.period.to_f64()
-    // 恒等の近くだけ、次の粒が来るまで下げない。離れたら次の声門パルスを読まない長さにする。
-    let off = (p - 1.0).abs() + (f - 1.0).abs()
-    let slack = if off < 0.05 { (1.0 - off * 20.0) * 0.3 * period } else { 0.0 }
+    // 合成周期と、読み出し速度を変えた 1 周期との差をのりしろの長さで測る。
+    // 両者が等しければ波形がそのままつながるので、減衰も音量補正も増やさない。
+    let short = c.ramp_len.to_f64()
+    let interval = period / p
+    let duration = period / f
+    let gap = (interval - duration).abs()
+    let blend = std.f64.min(1.0, gap / short)
+    let slack = if p <= f { (1.0 - blend) * 0.3 * period } else { 0.0 }
     let stretch = EXT * period * std.f64.max(1.0 - p / f, 0.0)
-    let reach = std.f64.max((period - pre + slack + stretch) / f, c.ramp_len.to_f64())
-    let tail = reach + c.ramp_len.to_f64()
+    let reach = std.f64.max((period - pre + slack + stretch) / f, short)
+    if p > f {
+        // 粒が重なる側では、等速に近づくほど前の粒の終端を次の立ち上がりに合わせる。
+        let next = interval - pre
+        reach = next + blend * (reach - next)
+    }
+    let tail = reach + short
     let ahead = if f > 1.0 { (f - 1.0) * tail } else { (1.0 - f) * pre }
     let band = Band.new(c.rate * f)
     let bound = s - band.radius.to_f64() - ahead
@@ -296,19 +310,23 @@ priv fn Changer.start_voiced(mut c: Changer, pos: f64, planned: f64, on_mark: bo
         c.ana.newest_mark_at_or_before(bound) ?? std.f64.min(aligned, bound)
     }
     let pg = std.f64.pow(p, if p > 1.0 { PITCH_UP_GAIN } else { PITCH_DOWN_GAIN })
-    let gain = (pg * std.f64.pow(f, if f > 1.0 { FORMANT_UP_GAIN } else { FORMANT_DOWN_GAIN })).to_f32()
-    // 恒等では次の粒ののりしろと相補でないといけないので、長く下げるのは離れたときだけ。
-    let short = c.ramp_len.to_f64()
-    let down = if off < 0.05 { short } else { std.f64.max(short, std.f64.min(FALL * period / f, reach)) }
+    let scale = pg * std.f64.pow(f, if f > 1.0 { FORMANT_UP_GAIN } else { FORMANT_DOWN_GAIN })
+    let gain = (1.0 + blend * (scale - 1.0)).to_f32()
+    let long = std.f64.max(short, std.f64.min(FALL * period / f, reach))
+    let down = short + (long - short) * blend
     // 高い声では次の粒までに立ち上がりきる長さにする。マーク探索の揺れ(±15%)も見込む。
     let up = std.f64.min(short, 0.85 * period / p)
     let low = if locked { Harmonics.zero() } else {
         Harmonics.fit(c.ring, c.ana.next - 1, period, c.rate)
     }
+    // フォルマント上げで短くなった分だけ中域を補正。基音が補正帯域に近い高音は対象外。
+    let hz = 48000.0 * c.rate * std.f64.max(1.0, p) / period
+    let shift = std.f64.max(0.0, period - duration)
+    let correction = std.f64.min(blend, shift / short) * std.f64.clamp((500.0 - hz) / 200.0, 0.0, 1.0)
     c.add(Grain {
-        low, pitch: p,
+        low, correction: correction.to_f32(), pitch: p,
         on: true, onset: std.f64.max(pos - 1.0, s - pre), s, a, speed: f, band,
-        up: up.to_f32(), fall: s + reach + short - down, gain, cut: p <= f * 1.0001, voiced: true, down: down.to_f32(),
+        up: up.to_f32(), fall: s + reach + short - down, gain, cut: p <= f, voiced: true, down: down.to_f32(),
     })
 }
 
@@ -322,7 +340,7 @@ priv fn Changer.start_unvoiced(mut c: Changer, pos: f64, planned: f64) {
     let band = Band.new(c.rate * f)
     let a = std.f64.min(s - c.delay.to_f64(), s - band.radius.to_f64() - ahead)
     c.add(Grain {
-        low: Harmonics.zero(), pitch: 1.0,
+        low: Harmonics.zero(), correction: 0.0, pitch: 1.0,
         on: true, onset: std.f64.max(pos - 1.0, s - pre), s, a, speed: f, band,
         up: c.ramp_len.to_f32(), fall: s + 1.3 * hop - pre, gain: 1.0,
         cut: true, voiced: false, down: c.ramp_len.to_f32(),
@@ -336,10 +354,13 @@ priv fn Changer.add(mut c: Changer, next: Grain) {
     if prev.on && prev.cut {
         g.onset = std.f64.max(g.onset, prev.onset + prev.up.to_f64())
     }
-    // のりしろを相補にする。自然な終わりがずっと先なら重ねたままにする。
-    if prev.on && prev.cut && g.onset < prev.fall {
-        c.grains[c.newest].fall = g.onset
-        c.grains[c.newest].down = g.up
+    // 次の立ち上がりが終わるまでに前の粒を閉じる。すでに減衰中なら、
+    // 立ち上がり開始時の窓の位相を保って残り時間だけを短縮する。
+    if prev.on && prev.cut && prev.fall + prev.down.to_f64() > g.onset + g.up.to_f64() {
+        let phase = std.f64.max(0.0, (g.onset - prev.fall) / prev.down.to_f64())
+        let down = g.up.to_f64() / (1.0 - phase)
+        c.grains[c.newest].fall = g.onset - phase * down
+        c.grains[c.newest].down = down.to_f32()
     }
     let slot: u64 = (c.newest + 1) % GRAINS
     for k in 0..GRAINS {

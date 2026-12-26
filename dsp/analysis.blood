@@ -4,8 +4,8 @@ const DEC_MASK: u64 = 4095
 const MARKS: u64 = 64
 const MARK_MASK: u64 = 63
 // ここから下の長さは 48kHz のサンプル数。`Analysis.new` で入力の標本化周波数に合わせる。
-/// 600Hz と 65Hz の周期。
-const MIN_PERIOD: u64 = 80
+/// 1200Hz と 65Hz の周期。高い歌声の 1kHz 付近でも上限に余裕を持たせる。
+const MIN_PERIOD: u64 = 40
 const MAX_PERIOD: u64 = 738
 /// 窓を周期に合わせると、高い声の候補で声道の共鳴 1 周期ぶんが似て見える。下限を置く。
 const MIN_WINDOW: u64 = 384
@@ -51,6 +51,7 @@ pub struct Analysis {
     priv y1: f32
     priv jump: f32
     priv weak: u64
+    priv double_lag_count: u64
     priv reanchor: bool
 }
 
@@ -85,6 +86,7 @@ pub fn Analysis.new(rate: f64, look: u64) -> Analysis {
         y1: 0.0,
         jump: 0.0,
         weak: 0,
+        double_lag_count: 0,
         reanchor: false,
     }
 }
@@ -135,6 +137,7 @@ priv fn Analysis.estimate(mut a: Analysis, i: u64) {
     let level = energy(a.hp, i + 1 - window, window, MASK) / window.to_f32()
     if level < 4.0e-6 {
         a.voiced = false
+        a.double_lag_count = 0
         a.reanchor = false
         return
     }
@@ -181,46 +184,72 @@ priv fn Analysis.estimate(mut a: Analysis, i: u64) {
 /// 間引いた信号の正規化相互相関で候補の遅れを選ぶ。見つからなければ 0。
 priv fn Analysis.coarse(mut a: Analysis, k: u64) -> u64 {
     let best: f32 = 0.0
-    let top: u64 = 0
     let first = a.min_lag
     for lag in first - 1..=a.max_lag + 1 {
         let w = std.num.max(lag, a.dec_min_window)
         let r = if k + 1 >= w + lag { ncc(a.dec, k + 1 - w, lag, w, DEC_MASK) } else { 0.0 }
         a.score[lag] = r
-        if lag >= first && lag <= a.max_lag { top = lag }
     }
-    for lag in first..=top {
-        if a.score[lag] > best && a.is_peak(lag) { best = a.score[lag] }
+    // 8ms に 4 周期以上入る高音では、間引き後の半サンプルのずれだけで
+    // 相関が大きく下がり、倍周期に負ける。山の周りだけ元の波形で測り直す。
+    let high = a.dec_min_window / 4
+    let left = a.score[first - 1]
+    for lag in first..=a.max_lag {
+        let mid = a.score[lag]
+        let peak = mid >= 0.3 && mid >= left && mid >= a.score[lag + 1]
+        left = mid
+        a.score[lag] = if !peak { 0.0 } else if lag <= high { a.short_score(lag) } else { mid }
+        best = std.f32.max(best, a.score[lag])
     }
-    if best < 0.3 { return 0 }
-    // 倍の周期を選ばないよう、十分高い山のうち短いほうを取る。
+    if best < 0.3 {
+        a.double_lag_count = 0
+        return 0
+    }
+
+    // 母音の強い倍音を基音にしないよう、高音の候補は長い周期と
+    // ほぼ同じ相関があるときだけ採用する。
     let pick: u64 = 0
-    for lag in first..=top {
-        if a.is_peak(lag) && a.score[lag] >= 0.87 * best {
-            pick = lag
-            break
+    let near: u64 = 0
+    let prev = a.period / a.stride.to_f32()
+    for lag in first..=a.max_lag {
+        let score = a.score[lag]
+        if score <= 0.0 { continue }
+        let ratio: f32 = if lag <= high { 0.97 } else { 0.87 }
+        if pick == 0 && score >= ratio * best { pick = lag }
+        if a.voiced && (lag.to_f32() - prev).abs() < 0.2 * prev && (near == 0 || score > a.score[near]) {
+            near = lag
         }
     }
-    if a.voiced && pick != 0 {
-        let prev = a.period / a.stride.to_f32()
-        let near: u64 = 0
-        for lag in first..=top {
-            if a.is_peak(lag) && (lag.to_f32() - prev).abs() < 0.2 * prev && (near == 0 || a.score[lag] > a.score[near]) {
-                near = lag
-            }
-        }
+    // 母音の途中で倍周期が一時的に勝っても、元の周期に十分な相関が
+    // 残る間は最大 6 回 (約 8ms) だけ待つ。持続する変化は通常どおり判定する。
+    let doubled = (pick.to_f32() - 2.0 * prev).abs() < 2.0 * JUMP * prev
+    if near != 0 && pick != 0 && doubled && a.score[near] >= 0.55 && a.score[near] > a.score[pick] - 0.32 {
+        a.double_lag_count += 1
+        if a.double_lag_count <= 6 { return near }
+    } else {
+        a.double_lag_count = 0
+    }
+    if near != 0 && pick != 0 {
         // 雑音の後に倍周期へ固定されないよう、短い周期でもほぼ一致すれば
         // 前回値の優先を外す。周期の変更には estimate で 2 回の一致が必要。
         let multiple = (near + pick / 2) / pick
         let harmonic = (multiple == 2 || multiple == 3) && (near.to_f32() - (multiple * pick).to_f32()).abs() <= 2.0
         let shorter = harmonic && a.score[pick] >= 0.95 && a.score[pick] >= a.score[near] - 0.03
-        if near != 0 && !shorter && a.score[near] > a.score[pick] - 0.08 { pick = near }
+        let margin: f32 = if near <= high { 0.03 } else { 0.08 }
+        if !shorter && a.score[near] > a.score[pick] - margin { pick = near }
     }
     pick
 }
 
-priv fn Analysis.is_peak(a: Analysis, lag: u64) -> bool {
-    a.score[lag] >= a.score[lag - 1] && a.score[lag] >= a.score[lag + 1]
+priv fn Analysis.short_score(a: Analysis, lag: u64) -> f32 {
+    let center = lag * a.stride
+    let radius = (a.stride + 1) / 2
+    let from = a.next - a.min_window
+    let best: f32 = 0.0
+    for d in std.num.max(a.min_period, center - radius)..=center + radius {
+        best = std.f32.max(best, ncc(a.hp, from, d, a.min_window, MASK))
+    }
+    best
 }
 
 /// 元の速さで ±5 サンプルを詰め、放物線で小数の周期を出す。

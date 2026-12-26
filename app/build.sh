@@ -3,10 +3,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 cli/build.sh
 driver/build.sh
+monitor/build.sh
 app=app/build/Koe.app
 rm -rf "$app"
-mkdir -p "$app"/Contents/{MacOS,Helpers,Resources}
+mkdir -p "$app"/Contents/{MacOS,Helpers,Resources,Frameworks}
 cp app/Info.plist "$app/Contents/"
+lib="$app/Contents/Frameworks/AudioMonitor.dylib"
+cp monitor/build/AudioMonitor.dylib "$lib"
+codesign --force --sign "Developer ID Application" --identifier dev.amas.koe.AudioMonitor --options runtime --timestamp "$lib"
+digest=$(shasum -a 256 "$lib" | awk '{print $1}')
+plutil -insert AudioMonitorProvider.LibrarySHA256 -string "$digest" "$app/Contents/Info.plist"
 xcrun swift app/icon/make.swift
 iconutil -c icns app/build/Koe.iconset -o "$app/Contents/Resources/Koe.icns"
 cp cli/build/koe "$app/Contents/Helpers/"

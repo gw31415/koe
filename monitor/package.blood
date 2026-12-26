@@ -1,0 +1,7 @@
+Package {
+    name: "koe_monitor"
+    deps: [
+        Dep { name: "dsp", source: .Path { path: "../dsp" }, caps: [.Env, .Fs, .Stdio] }
+    ]
+    ffi: Ffi { symbols: ["koe_monitor_*"] }
+}

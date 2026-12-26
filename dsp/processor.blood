@@ -1,0 +1,24 @@
+namespace dsp
+
+/// ドライバーの WriteMix と、プロセス内モニターが共有する 48 kHz モノラルの変換処理。
+@repr(C)
+pub struct Processor {
+    pub changer: Changer
+    pub mix: u64
+    pub scratch: [f32; 256]
+}
+
+pub fn Processor.new() -> Processor {
+    Processor { changer: Changer.new(48000), mix: 0xFFFF_FFFF_FFFF_FFFF, scratch: [0.0; 256] }
+}
+
+/// scratch の先頭 frames 個をインプレースで変換する。
+pub fn Processor.render(mut p: Processor, mix: u64, frames: u64) requires frames <= 256 {
+    if p.mix != mix {
+        p.changer.set(std.f32.from_bits(mix.to_u32()), std.f32.from_bits((mix >> 32).to_u32()))
+        p.mix = mix
+    }
+    p.changer.push(p.scratch[0..frames])
+    let end = p.changer.pushed.to_f64()
+    p.changer.pull(mut p.scratch[0..frames], end)
+}

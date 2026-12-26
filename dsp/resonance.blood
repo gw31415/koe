@@ -1,0 +1,70 @@
+namespace dsp
+
+// 出力は入力レートによらず 48kHz。中心で倍率 1 の帯域通過フィルター。
+// 分子が b * (1 - z^-2) なので状態は 2 個で足りる。
+@repr(C)
+priv struct Resonator {
+    priv b: f32
+    priv a1: f32
+    priv a2: f32
+    priv z1: f32
+    priv z2: f32
+}
+
+priv fn Resonator.new(hz: f64, q: f64) -> Resonator {
+    let w = std.f64.TAU * hz / 48000.0
+    let alpha = std.f64.sin(w) / (2.0 * q)
+    Resonator {
+        b: (alpha / (1.0 + alpha)).to_f32(),
+        a1: (2.0 * std.f64.cos(w) / (1.0 + alpha)).to_f32(),
+        a2: ((alpha - 1.0) / (1.0 + alpha)).to_f32(),
+        z1: 0.0, z2: 0.0,
+    }
+}
+
+priv fn Resonator.step(mut r: Resonator, x: f32) -> f32 {
+    let v = r.b * x
+    let y = v + r.z1
+    r.z1 = r.a1 * y + r.z2
+    r.z2 = r.a2 * y - v
+    y
+}
+
+/// フォルマント上げで母音の共鳴の谷に残る 1kHz 付近の成分を抑える。
+@repr(C)
+pub struct Resonance {
+    priv mid: Resonator
+    priv upper: Resonator
+    priv amount: f32
+    priv power: f32
+    priv mid_power: f32
+    priv upper_power: f32
+}
+
+pub fn Resonance.new() -> Resonance {
+    Resonance {
+        mid: Resonator.new(1000.0, 2.0), upper: Resonator.new(1850.0, 2.0),
+        amount: 0.0, power: 0.0, mid_power: 0.0, upper_power: 0.0,
+    }
+}
+
+pub fn Resonance.mix(mut r: Resonance, low: f32, rest: f32, target: f32) -> f32 {
+    let x = low + rest
+    if target == 0.0 && r.amount < 0.00001 {
+        if r.power != 0.0 || r.amount != 0.0 { r = Resonance.new() }
+        return x
+    }
+    // 保護した低次倍音はそのまま。切り替えは約 3ms、音量比は約 15ms で追従する。
+    let mid = r.mid.step(rest)
+    let upper = r.upper.step(rest)
+    r.power += (x * x - r.power) / 720.0
+    r.mid_power += (mid * mid - r.mid_power) / 720.0
+    r.upper_power += (upper * upper - r.upper_power) / 720.0
+    // 中域だけで全体の半分を占める主共鳴は保ち、上の帯域が強いほど補正を弱める。
+    let share = r.mid_power / (r.power + 1.0e-12)
+    let room = std.f32.max(0.0, 1.0 - 2.0 * share)
+    let balance = r.mid_power / (r.mid_power + r.upper_power + 1.0e-12)
+    let scale = room * std.f32.min(1.0, 2.0 * balance)
+    r.amount += (target * scale - r.amount) / 144.0
+    x + r.amount * (0.2 * upper - 0.33 * mid)
+}

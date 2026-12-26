@@ -569,3 +569,137 @@ test "フォルマント +1.5 で低次倍音を含む声の位相は 88 サン�
     for i in 0..y.len() { assert y[i] == block[i] }
     assert snr_db(x[12000..72000], y[12000..72000], 88) > 40.0
 }
+
+test "強い倍音と間引きのずれがあっても、基音を倍・半分に取り違えない" {
+    // 345Hz の第 2 倍音は 690Hz。774Hz の周期は間引き後の約 15.5 サンプルで、
+    // 第 3 倍音が強いと整数ラグの相関は倍周期の方が高くなる。
+    for (hz, harmonic) in [(345.0f64, 2.0f64), (774.0, 3.0), (960.0, 3.0), (1046.5, 3.0), (1180.0, 3.0)] {
+        let c = Changer.new(48000)
+        let phase = 0.0
+        let block: [f32; 64] = [0.0; 64]
+        let out: [f32; 64] = [0.0; 64]
+        for k in 0..240 {
+            for i in 0..64 {
+                let t = (k * 64 + i).to_f64() / SR
+                phase += std.f64.TAU * hz * (1.0 + 0.01 * std.f64.sin(32.0 * t)) / SR
+                block[i] = (0.05 * std.f64.sin(phase) + 0.2 * std.f64.sin(harmonic * phase)).to_f32()
+            }
+            c.push(block)
+            c.pull(mut out, c.pushed.to_f64())
+            if k > 40 {
+                assert c.ana.voiced
+                assert (SR / c.ana.period.to_f64() / hz - 1.0).abs() < 0.03
+            }
+        }
+    }
+}
+
+test "600Hz を越えてフォルマントを上げても半整数次の成分を作らない" {
+    for hz in [620.0f64, 650.0, 760.0, 850.0, 1046.5, 1180.0] {
+        let x = voice(72000, hz, 1.0)
+        let y = run(x, 0.0, 1.5, 15)
+        let peak = std.f64.max(level_at(y, hz), level_at(y, 2.0 * hz))
+        assert peak > level_at(x, hz) - 6.0
+        for ratio in [0.5f64, 1.5, 2.5] {
+            assert level_at(y, ratio * hz) < peak - 40.0
+        }
+    }
+}
+
+test "フォルマント上げの中域補正は低次成分と主共鳴を保ち、弱い 1kHz と上の帯域の差を縮める" {
+    let r = Resonance.new()
+    let x: Vec<f32> = []
+    let y: Vec<f32> = []
+    for i in 0..72000 {
+        let t = std.f64.TAU * 125.0 * i.to_f64() / SR
+        let low = (0.20 * std.f64.sin(t)).to_f32()
+        let rest = (0.025 * std.f64.sin(8.0 * t) + 0.020 * std.f64.sin(15.0 * t)).to_f32()
+        x.push(low + rest)
+        y.push(r.mix(low, rest, 1.0))
+    }
+    let mid = level_at(y, 1000.0) - level_at(x, 1000.0)
+    let upper = level_at(y, 1875.0) - level_at(x, 1875.0)
+    assert (level_at(y, 125.0) - level_at(x, 125.0)).abs() < 0.05
+    assert mid > -4.0 && mid < -2.0
+    assert upper > 0.5 && upper < 2.0
+
+    // 同じ帯域でも、それ自体が主な共鳴なら抑えない。
+    for i in 0..12000 {
+        let t = std.f64.TAU * 125.0 * i.to_f64() / SR
+        let v = (0.20 * std.f64.sin(8.0 * t) + 0.14 * std.f64.sin(15.0 * t)).to_f32()
+        let out = r.mix(0.0, v, 1.0)
+        if i > 6000 { assert (out - v).abs() < 0.00001 }
+    }
+    for i in 0..4800 {
+        let out = r.mix(0.0, 0.0, 0.0)
+        if i > 2400 { assert out == 0.0 }
+    }
+}
+
+test "短い倍周期の揺れは無視し、持続する変化には追従する" {
+    let c = Changer.new(48000)
+    let block: [f32; 64] = [0.0; 64]
+    let out: [f32; 64] = [0.0; 64]
+    for k in 0..180 {
+        let sub = if (k >= 60 && k < 66) || k >= 120 { 0.4 } else { 0.0 }
+        for i in 0..64 {
+            let t = std.f64.TAU * 100.0 * (k * 64 + i).to_f64() / SR
+            block[i] = (0.2 * (std.f64.sin(2.0 * t) + sub * std.f64.sin(t))).to_f32()
+        }
+        c.push(block)
+        c.pull(mut out, c.pushed.to_f64())
+        if k > 40 && k < 120 { assert (c.ana.period - 240.0).abs() < 24.0 }
+        if k > 145 { assert (c.ana.period - 480.0).abs() < 24.0 }
+    }
+}
+
+test "倍音間隔が広い声では孤立した中域を少し抑え、上の帯域が強いときは抑えすぎない" {
+    for upper in [0.0f64, 0.13, 0.2] {
+        let r = Resonance.new()
+        let x: Vec<f32> = []
+        let y: Vec<f32> = []
+        for i in 0..72000 {
+            let t = std.f64.TAU * 200.0 * i.to_f64() / SR
+            let low = (0.2 * std.f64.sin(t)).to_f32()
+            let rest = (0.05 * std.f64.sin(5.0 * t) + upper * std.f64.sin(9.0 * t)).to_f32()
+            x.push(low + rest)
+            y.push(r.mix(low, rest, 1.0))
+        }
+        let mid = level_at(y, 1000.0) - level_at(x, 1000.0)
+        if upper == 0.0 { assert mid > -3.0 && mid < -2.0 }
+        else if upper < 0.2 { assert mid > -2.0 && mid < -1.0 }
+        else { assert mid > -1.0 && mid < 0.0 }
+    }
+}
+
+test "Pitch と Formant が同じ倍率なら、倍音同士の強さの比を維持する" {
+    for hz in [120.0f64, 200.0, 320.0] {
+        let x: Vec<f32> = []
+        for i in 0..72000 {
+            let t = std.f64.TAU * hz * i.to_f64() / SR
+            x.push((0.18 * std.f64.sin(t) + 0.09 * std.f64.sin(5.0 * t) + 0.06 * std.f64.sin(8.0 * t)).to_f32())
+        }
+        for st in [-3.0f32, 1.5, 4.0] {
+            let y = run(x, st, st, 15)
+            let out = hz * std.f64.exp2(st.to_f64() / 12.0)
+            let gain = level_at(y, out) - level_at(x, hz)
+            for k in [5.0f64, 8.0] {
+                let change = level_at(y, k * out) - level_at(x, k * hz)
+                assert (change - gain).abs() < 0.25
+            }
+        }
+    }
+}
+
+test "小さな Formant の変更で母音の音色に段差を作らない" {
+    for hz in [100.0f64, 160.0, 240.0] {
+        let x = voice(24000, hz, 1.0)
+        let last = run(x, 0.0, -1.0, 64)
+        for i in 1..=100 {
+            let f = i.to_f32() / 50.0 - 1.0
+            let y = run(x, 0.0, f, 64)
+            assert snr_db(last[12000..24000], y[12000..24000], 0) > 20.0
+            last = y
+        }
+    }
+}
