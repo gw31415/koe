@@ -15,10 +15,21 @@
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.7</string>
+	<string>0.4.0</string>
 	<key>CFBundleVersion</key>
-	<string>11</string>
-	<key>CFPlugInFactories</key>
+	<string>12</string>
+    <key>AudioControlProvider</key>
+    <dict>
+        <key>version</key><integer>1</integer>
+        <key>uid</key><string>Koe_UID</string>
+        <key>ui</key><string>dev.amas.koe</string>
+        <key>parameters</key>
+        <array>
+            <dict><key>id</key><string>pitch</string><key>min</key><real>-12</real><key>max</key><real>12</real></dict>
+            <dict><key>id</key><string>formant</string><key>min</key><real>-12</real><key>max</key><real>12</real></dict>
+        </array>
+    </dict>
+    <key>CFPlugInFactories</key>
 	<dict>
 		<key>32B95ADB-EE33-4E65-B010-DA35EE8B6729</key>
 		<string>KoeDriverFactory</string>

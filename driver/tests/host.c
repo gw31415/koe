@@ -156,7 +156,7 @@ static void check_value(const Prop *p, int sc, const void *d) {
         CHECK(l->mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelDescriptions && l->mChannelBitmap == 0 &&
               l->mNumberChannelDescriptions == 1 && l->mChannelDescriptions[0].mChannelLabel == kAudioChannelLabel_Mono, "layout"); break; }
     case CUSTOM:
-        CHECK(u[0] == 'kmix' && u[1] == kAudioServerPlugInCustomPropertyDataTypeCFPropertyList &&
+        CHECK(u[0] == 'ac01' && u[1] == kAudioServerPlugInCustomPropertyDataTypeCFPropertyList &&
               u[2] == kAudioServerPlugInCustomPropertyDataTypeNone, "mix property descriptor");
         CHECK(u[3] == 'dmon' && u[4] == kAudioServerPlugInCustomPropertyDataTypeCFPropertyList &&
               u[5] == kAudioServerPlugInCustomPropertyDataTypeNone, "monitor descriptor");
@@ -393,11 +393,21 @@ static OSStatus io(UInt32 op, long long time, UInt32 frames, void *buf) {
 #define WRITE kAudioServerPlugInIOOperationWriteMix
 #define READ kAudioServerPlugInIOOperationReadInput
 
-static OSStatus mix(float pitch, float formant, int enabled) {
-    float pair[] = { pitch, formant };
-    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)pair, enabled ? sizeof pair : 0);
-    OSStatus e = set(DEV, 'kmix', &data, sizeof data);
+static uint64_t session = 1, sequence;
+static OSStatus control(pid_t pid, uint32_t op, uint64_t token, uint64_t seq, float pitch, float formant) {
+    uint8_t packet[32] = "AC01";
+    memcpy(packet+4,&op,4); memcpy(packet+8,&token,8); memcpy(packet+16,&seq,8);
+    memcpy(packet+24,&pitch,4); memcpy(packet+28,&formant,4);
+    CFDataRef data = CFDataCreate(NULL, packet, sizeof packet);
+    AudioObjectPropertyAddress a = addr('ac01', kAudioObjectPropertyScopeGlobal);
+    OSStatus e = D->SetPropertyData(drv, DEV, pid, &a, 0, NULL, sizeof data, &data);
     CFRelease(data);
+    return e;
+}
+static OSStatus mix(float pitch, float formant, int enabled) {
+    uint32_t op = enabled ? (sequence ? 2 : 1) : 3;
+    OSStatus e = control(getpid(), op, session, ++sequence, pitch, formant);
+    if (!e && !enabled) { session++; sequence = 0; }
     return e;
 }
 
@@ -409,10 +419,14 @@ static void test_conversion(void) {
     io(READ, 0, 256, r);
     CHECK(!memcmp(r, (float[256]){0}, sizeof r), "no dry signal without controller");
     CHECK(mix(4, 2, 1) == 0, "enable");
+    CHECK(control(getpid(),1,session+1,1,0,0) != 0, "second owner");
+    CHECK(control(getpid(),2,session,sequence,0,0) != 0, "replayed update");
+    CHECK(control(getpid()+1,3,session,sequence+1,0,0) != 0, "different client");
+    CHECK(control(getpid(),3,session+1,sequence+1,0,0) != 0, "different session");
     CHECK(mix(NAN, 0, 1) != 0 && mix(0, 13, 1) != 0, "reject bad controls");
     CFStringRef wrong = CFSTR("invalid");
-    CHECK(set(DEV, 'kmix', &wrong, sizeof wrong) != 0, "reject wrong type");
-    AudioObjectPropertyAddress a = addr('kmix', kAudioObjectPropertyScopeGlobal);
+    CHECK(set(DEV, 'ac01', &wrong, sizeof wrong) != 0, "reject wrong type");
+    AudioObjectPropertyAddress a = addr('ac01', kAudioObjectPropertyScopeGlobal);
     CFDataRef data = NULL;
     UInt32 used;
     CHECK(D->GetPropertyData(drv, DEV, 0, &a, 0, NULL, sizeof data, &used, &data) == 0 &&
@@ -444,6 +458,11 @@ static void test_conversion(void) {
     CHECK(!memcmp(r, (float[256]){0}, sizeof r), "mute even previously buffered samples");
     CHECK(mix(0, 0, 1) == 0, "re-enable");
     memset(w, 0, sizeof w);
+    io(READ, 256 * 220, 256, r);
+    CHECK(!memcmp(r, w, sizeof r), "no old ring samples after re-acquire");
+    io(WRITE, 256 * 221, 256, w);
+    io(READ, 256 * 221, 256, r);
+    CHECK(!memcmp(r, (float[256]){0}, sizeof r), "no retained DSP after re-acquire");
     io(WRITE, 1000000, 256, w);
     io(READ, 1000000, 256, r);
     CHECK(!memcmp(r, (float[256]){0}, sizeof r), "no DSP history across a gap");
@@ -788,7 +807,12 @@ static void *churn_thread(void *arg) {
 }
 
 static void test_concurrent(void) {
-    mix(0, 0, 1);
+    // The allocation and timing tests can outlive the previous five-second lease.
+    if (mix(0, 0, 1) != 0) {
+        session++;
+        sequence = 0;
+        CHECK(!mix(0, 0, 1), "acquire fresh controller for concurrency test");
+    }
     CHECK(D->StartIO(drv, DEV, 1) == 0, "start");
     pthread_t th[4];
     stop_threads = 0;
@@ -805,7 +829,7 @@ static void test_concurrent(void) {
         fill(w, t, n);
         io(WRITE, t, n, w); io(READ, t, n, r);
         if (!matches(r, t, n, 0)) bad++;
-        if (blocks % 1024 == 0) mix(0, 0, 1);
+        if (blocks % 1024 == 0) CHECK(!mix(0, 0, 1), "renew concurrent controller");
         t += n; blocks++;
     }
     stop_threads = 1;
@@ -971,6 +995,13 @@ int main(int argc, char **argv) {
     uid_qualifier = CFSTR("Koe_UID");
     if (!load(path)) return 2;
     if (!strcmp(mode, "monitor") && argc == 4) { test_provider(argv[3]); }
+    else if (!strcmp(mode, "expiry")) {
+        CHECK(!mix(1,1,1), "acquire");
+        sleep(6);
+        CHECK(mix(1,1,1) != 0, "expired renewal denied");
+        CHECK(!control(getpid(),1,session+1,1,0,0), "fresh session after expiry");
+        CHECK(mix(1,1,0) != 0, "expired release denied");
+    }
     else if (!strcmp(mode, "load")) { test_each_property(); }
     else {
         printf("properties (%zu declared, 3 scopes each)\n", NPROPS); test_each_property(); test_unknown(); test_set();

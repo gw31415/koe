@@ -107,10 +107,14 @@ priv fn nccf(y: [f32], from: u64, len: u64, lag: u64) -> f64 {
 
 /// 周期は候補全体(40〜1000Hz)から探す。狙いの近くだけを見るとオクターブ違いを見逃す。
 priv fn f0_of(y: [f32]) -> f64 {
+    f0_window(y, 24000, 9600)
+}
+
+priv fn f0_window(y: [f32], start: u64, length: u64) -> f64 {
     let score: Vec<f64> = Vec.filled(1202, 0.0)
     let best = 0.0
     for lag in 47..=1201 {
-        score[lag] = nccf(y, 24000, 9600, lag)
+        score[lag] = nccf(y, start, length, lag)
         if lag >= 48 && score[lag] > best { best = score[lag] }
     }
     for lag in 48..=1200 {
@@ -126,8 +130,10 @@ priv fn f0_of(y: [f32]) -> f64 {
 
 /// Hann 窓をかけた 1 周波数の振幅(dB)。
 priv fn level_at(y: [f32], hz: f64) -> f64 {
-    let n: u64 = 48000
-    let from: u64 = 12000
+    window_level_db(y, hz, 12000, 48000)
+}
+
+priv fn window_level_db(y: [f32], hz: f64, from: u64, n: u64) -> f64 {
     let k = 2.0 * std.f64.cos(std.f64.TAU * hz / SR)
     let s1 = 0.0
     let s2 = 0.0
@@ -230,7 +236,7 @@ test "フォルマントを変えると共鳴は狙いから 4% 以内、F0 は 
 
 test "フォルマントを変えると共鳴は狙いから 4% 以内、F0 は 0.5% 以内 (220Hz)" {
     provide { std.sys.Host } {
-        for st in [-7.0f32, -3.0, 3.0, 7.0] { formant_case(220.0, st) }
+        for st in [-7.0f32, -3.0, 1.5, 3.0, 7.0] { formant_case(220.0, st) }
     }
 }
 
@@ -700,6 +706,512 @@ test "小さな Formant の変更で母音の音色に段差を作らない" {
             let y = run(x, 0.0, f, 64)
             assert snr_db(last[12000..24000], y[12000..24000], 0) > 20.0
             last = y
+        }
+    }
+}
+
+test "中程度の補正では低次倍音を保ち、1200Hz の張り出しと 2800Hz の不足を緩和する" {
+    let r = Resonance.new()
+    let x: Vec<f32> = []
+    let y: Vec<f32> = []
+    for i in 0..72000 {
+        let t = std.f64.TAU * 200.0 * i.to_f64() / SR
+        let low = (0.20 * std.f64.sin(t)).to_f32()
+        let rest = (0.05 * std.f64.sin(6.0 * t) + 0.025 * std.f64.sin(14.0 * t)).to_f32()
+        x.push(low + rest)
+        y.push(r.mix(low, rest, 0.5))
+    }
+    assert (level_at(y, 200.0) - level_at(x, 200.0)).abs() < 0.05
+    let mid = level_at(y, 1200.0) - level_at(x, 1200.0)
+    let upper = level_at(y, 2800.0) - level_at(x, 2800.0)
+    assert mid > -4.0 && mid < -1.0
+    assert upper > 1.0 && upper < 3.0
+}
+
+test "中低域が強い母音だけ抜けを補い、明るい母音では過度に強調しない" {
+    for amplitude in [0.015f64, 0.12] {
+        let r = Resonance.new()
+        let x: Vec<f32> = []
+        let y: Vec<f32> = []
+        for i in 0..72000 {
+            let t = std.f64.TAU * 200.0 * i.to_f64() / SR
+            let low = (0.10 * std.f64.sin(t)).to_f32()
+            let rest = (0.12 * std.f64.sin(4.0 * t) + amplitude * std.f64.sin(14.0 * t)).to_f32()
+            x.push(low + rest)
+            y.push(r.mix(low, rest, 0.5))
+        }
+        let upper = level_at(y, 2800.0) - level_at(x, 2800.0)
+        let body = level_at(y, 800.0) - level_at(x, 800.0)
+        if amplitude < 0.1 {
+            assert upper > 3.0 && upper < 5.0
+            assert body < -1.5 && body > -4.0
+        } else {
+            assert upper < 2.5
+            assert body > -1.5
+        }
+    }
+}
+
+test "母音の帯域追従は入力との差を縮め、同じ音や無音の出力に原音を混ぜない" {
+    for hz in [780.0f64, 1100.0, 1460.0, 1810.0, 2240.0] {
+        for gain in [0.5f32, 1.0, 2.0, 0.0] {
+            let e = VowelEnvelope.new()
+            let error = 0.0f64
+            let before = 0.0f64
+            for i in 0..12000 {
+                let x = (0.1 * std.f64.sin(std.f64.TAU * hz * i.to_f64() / SR)).to_f32()
+                let y = gain * x
+                let z = e.mix(x, y, 1.0)
+                if gain == 1.0 || gain == 0.0 { assert z == y }
+                if i >= 6000 {
+                    error += (z - x).abs().to_f64()
+                    before += (y - x).abs().to_f64()
+                }
+            }
+            if gain == 0.5 || gain == 2.0 { assert error < 0.6 * before }
+        }
+    }
+}
+
+test "小幅なフォルマント上げで無声子音の波形とタイミングを保つ" {
+    let x: Vec<f32> = []
+    let seed: u64 = 53
+    for i in 0..24000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        x.push(0.02 * (seed.to_f32() / 1073741824.0 - 1.0))
+    }
+    let y = run(x, 0.0, 1.5, 15)
+    assert snr_db(x[2400..24000], y[2400..24000], 88) > 45.0
+}
+
+test "抑揚のある母音では原音の周期を保ち、共鳴の変化も残る" {
+    let x = varying_voice(72000, 230.0, 1.0, 55.0)
+    let y = run(x, 0.0, 1.5, 15)
+    let z = run(x, 0.0, 1.5, 512)
+    for i in 0..y.len() { assert y[i] == z[i] }
+    let change = snr_db(x[4800..72000], y[4800..72000], 88)
+    assert change < 35.0
+    for i in 0..12 {
+        let start = 4800 + i * 4800
+        let output = y[start + 88..start + 4888]
+        // 原音の再推定では第3倍音を拾うため、相関窓の中央（パルス間隔は先頭の周波数で決まる）での合成周波数を使う。
+        let t = (start + 800 + 720).to_f64() / SR
+        let f = 230.0 + 55.0 * std.f64.sin(std.f64.TAU * 3.0 * t)
+        assert (f0_window(output, 800, 1440) / f - 1.0).abs() < 0.03
+    }
+}
+
+test "小幅なフォルマント上げで、異なる声域でも基音を保って共鳴を動かす" {
+    provide { std.sys.Host } {
+        for f0 in [85.0f64, 110.0, 150.0, 185.0, 220.0, 260.0] {
+            for st in [1.5f32, 1.6] { formant_case(f0, st) }
+        }
+    }
+}
+
+test "小幅なフォルマント上げで定常母音に粒や係数更新の側帯波を作らない" {
+    for f0 in [100.0f64, 200.0, 300.0] {
+        let period = (SR / f0).to_u64()
+        let x = voice(48000, f0, 1.0)
+        let y = run(x, 0.0, 1.6, 15)
+        // 入力は整数周期。周期間の差には窓と発声の位置ずれによる変調が現れる。
+        let snr = snr_db(y[24000..48000], y[24000..48000], period)
+        provide { std.sys.Host } { std.sys.Stdio.eprintln("f0=$f0 period_snr=$snr") }
+        assert snr > 45.0
+    }
+}
+
+test "小幅な上げを切ってから再度使うときは以前の母音の包絡を持ち込まない" {
+    let first = VocalTract.new(1.0, DELAY)
+    let control = VocalTract.new(1.0, DELAY)
+    let ana = Analysis.new(1.0, 32)
+    ana.voiced = true
+    ana.periodicity = 0.96
+    let x = voice(24000, 150.0, 1.0)
+    for i in 0..24000 {
+        let ratio = if i >= 10000 && i < 12000 { 1.0f32 } else { 1.09 }
+        let a = first.mix(x[i], x[i], x[i], ratio, 1.0, 1.0, ana)
+        let b = control.mix(x[i], x[i], x[i], if i < 12000 { 1.0 } else { ratio }, 1.0, 1.0, ana)
+        if i > 10300 { assert a == b }
+    }
+}
+
+test "小幅なフォルマント上げは入力レートが変わっても先読みで次のブロックに依存しない" {
+    for rate in [8000u32, 16000, 24000, 44100, 48000, 96000] {
+        let x: Vec<f32> = []
+        for i in 0..rate.to_u64() {
+            let t = std.f64.TAU * 170.0 * i.to_f64() / rate.to_f64()
+            x.push((0.12 * std.f64.sin(t) + 0.09 * std.f64.sin(4.0 * t) + 0.05 * std.f64.sin(9.0 * t)).to_f32())
+        }
+        let first: Vec<f32> = Vec.filled(48000, 0.0)
+        for block in [15u64, 480] {
+            let c = Changer.new(rate)
+            c.set(0.0, 1.6)
+            let y: Vec<f32> = Vec.filled(48000, 0.0)
+            for k in 0..48000 / block {
+                let end = (k + 1) * block
+                let input_end = end.to_f64() * c.rate
+                c.push(x[c.pushed..input_end.to_u64()])
+                c.pull(mut y[k * block..end], input_end)
+            }
+            assert (f0_of(y) / 170.0 - 1.0).abs() < 0.005
+            if block == 15 { for i in 0..48000 { first[i] = y[i] } }
+            else { assert snr_db(first, y, 0) > 70.0 }
+        }
+    }
+}
+
+test "包絡フィルターから粒への切り替え範囲でも小幅な操作で段差を作らない" {
+    for hz in [100.0f64, 160.0, 240.0] {
+        let x = voice(24000, hz, 1.0)
+        let last = run(x, 0.0, 1.9, 64)
+        for i in 1..=65 {
+            let st = 1.9 + i.to_f32() / 50.0
+            let y = run(x, 0.0, st, 64)
+            assert snr_db(last[12000..24000], y[12000..24000], 0) > 20.0
+            last = y
+        }
+    }
+}
+
+// 第 2 共鳴を挟む倍音の重心を、母音に入ってからの短い窓で測る。
+priv fn second_center(y: [f32], f0: f64, start: u64) -> f64 {
+    let total = 0.0
+    let moment = 0.0
+    for h in 1..20 {
+        let hz = h.to_f64() * f0
+        if hz >= 980.0 && hz < 1650.0 {
+            let p = std.f64.pow(10.0, 0.1 * window_level_db(y, hz, start, 1440))
+            total += p
+            moment += hz * p
+        }
+    }
+    moment / total
+}
+
+test "子音の後の短い母音でも第 2 共鳴の移動が始まる" {
+    for st in [1.5f32, 1.6] {
+        // 1220 Hz の共鳴自体の目標移動量は 111〜118 Hz。
+        // 倍音の重心は音高にも依存するので複数の声で平均し、過大な移動も検出する。
+        let sum = 0.0
+        for hz in [110.0f64, 135.0, 150.0, 175.0, 185.0, 200.0, 220.0, 245.0] {
+            let x = voice(4800, hz, 1.0)
+            let seed: u64 = 17
+            for i in 0..1000 {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                x[i] = 0.025 * (seed.to_f32() / 1073741824.0 - 1.0)
+            }
+            let y = run(x, 0.0, st, 15)
+            let shift = second_center(y, hz, 1480 + DELAY) - second_center(x, hz, 1480)
+            sum += shift
+            assert shift > 0.0
+        }
+        assert sum / 8.0 > 70.0
+        assert sum / 8.0 < 170.0
+    }
+}
+
+test "高い単音が無音から始まっても共鳴と誤認して頭を大きく削らない" {
+    for hz in [1000.0f64, 2500.0, 3600.0, 5000.0] {
+        let x: Vec<f32> = Vec.filled(9600, 0.0)
+        for i in 4800..9600 {
+            x[i] = (0.05 * std.f64.sin(std.f64.TAU * hz * i.to_f64() / SR)).to_f32()
+        }
+        let y = run(x, 0.0, 1.6, 15)
+        let gain = window_level_db(y, hz, 4800 + DELAY, 1440) - window_level_db(x, hz, 4800, 1440)
+        assert gain.abs() < 3.0
+    }
+}
+
+test "基音の強い高音で弱い倍音まで単音と誤認しない" {
+    for hz in [460.0f64, 490.0, 510.0, 535.0] {
+        let x: Vec<f32> = []
+        for i in 0..24000 {
+            let t = std.f64.TAU * hz * i.to_f64() / SR
+            x.push((0.15 * std.f64.sin(t) + 0.015 * std.f64.sin(t * 3.0) + 0.004 * std.f64.sin(t * 4.0)).to_f32())
+        }
+        let y = run(x, 0.0, 1.6, 15)
+        let lower = window_level_db(y, hz * 3.0, 12000 + DELAY, 9600) - window_level_db(x, hz * 3.0, 12000, 9600)
+        let upper = window_level_db(y, hz * 4.0, 12000 + DELAY, 9600) - window_level_db(x, hz * 4.0, 12000, 9600)
+        assert upper - lower > 1.0
+        assert upper - lower < 6.0
+    }
+}
+
+test "発声中のフォルマント操作でブロック長による差や瞬間的な段差を作らない" {
+    let x = voice(48000, 200.0, 1.0)
+    let reference: Vec<f32> = Vec.filled(48000, 0.0)
+    for block in [15u64, 64, 480] {
+        let y: Vec<f32> = Vec.filled(48000, 0.0)
+        let c = Changer.new(48000)
+        for i in 0..48000 / block {
+            let start = i * block
+            let end = start + block
+            let st = [0.0f32, 1.5, 1.6, 2.4, 3.2, 2.4, 1.6, 0.0, 1.5, 0.0]
+            c.set(0.0, st[start / 4800])
+            c.push(x[start..end])
+            c.pull(mut y[start..end], end.to_f64())
+        }
+        for i in 1..48000 {
+            if block == 15 { reference[i] = y[i] } else { assert y[i] == reference[i] }
+            assert (y[i] - y[i - 1]).abs() < 0.20
+        }
+    }
+}
+
+test "短い破裂音が減衰した直後に小さな息を増幅しすぎない" {
+    for hz in [800.0f64, 1200.0, 1600.0, 2200.0] {
+        let x: Vec<f32> = Vec.filled(9600, 0.0)
+        let seed: u64 = 7
+        for i in 4800..9600 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let t = std.f64.TAU * hz * i.to_f64() / SR
+            let noise = seed.to_f32() / 1073741824.0 - 1.0
+            x[i] = if i < 5280 { 0.08 * std.f64.sin(t).to_f32() + 0.006 * noise }
+                   else { 0.003 * std.f64.sin(1.1 * t).to_f32() + 0.001 * noise }
+        }
+        let y = run(x, 0.0, 1.6, 15)
+        for k in 0..6 {
+            let input = 0.0f32
+            let output = 0.0f32
+            for i in 5280 + k * 96..5376 + k * 96 {
+                input += x[i] * x[i]
+                output += y[i + DELAY] * y[i + DELAY]
+            }
+            // 破裂後の最初の 12 ms を 2 ms ごとに確認。増幅は 6 dB 未満。
+            assert output < input * 4.0
+        }
+    }
+}
+
+test "休止後の弱い摩擦音の立ち上がりと持続部分が消えない" {
+    for level in [0.004f32, 0.016, 0.064] {
+        let x: Vec<f32> = Vec.filled(16800, 0.0)
+        let a = voice(7200, 186.0, 1.0)
+        for i in 0..7200 { x[i] = a[i] }
+        let seed: u64 = 37
+        let last = 0.0f32
+        for i in 12000..16800 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let now = seed.to_f32() / 1073741824.0 - 1.0
+            x[i] = (now - last) * level
+            last = now
+        }
+        for amount in [1.5f32, 1.6] {
+            let y = run(x, 0.0, amount, 15)
+            // 5 ms 窓ごとに、最初の 10 ms の減衰は 6 dB 以下、以後は 2 dB 以下。
+            for k in 0..18 {
+                let input = 0.0f32
+                let output = 0.0f32
+                for i in 12000 + k * 240..12240 + k * 240 {
+                    input += x[i] * x[i]
+                    output += y[i + DELAY] * y[i + DELAY]
+                }
+                let floor = if k < 2 { 0.252f32 } else { 0.631f32 }
+                assert output > floor * input
+                assert output < 1.585 * input
+            }
+        }
+    }
+}
+
+test "強さが揺れる声の高次倍音を単独で過剰に強めない" {
+    for f0 in [175.0f64, 200.0, 240.0, 315.0, 350.0, 378.0] {
+        let x: Vec<f32> = Vec.filled(19200, 0.0)
+        let seed: u64 = 7
+        for i in 0..14400 {
+            let a = 0.0f64
+            let t = std.f64.TAU * i.to_f64() / SR
+            for k in 1..20 {
+                let amp = if k == 1 { 0.11 } else { 0.045 / k.to_f64() }
+                let modulator = 1.0 + 0.65 * std.f64.sin((22 + k % 4).to_f64() * t + k.to_f64())
+                a += amp * modulator * std.f64.sin(t * f0 * k.to_f64())
+            }
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let noise = seed.to_f64() / 1073741824.0 - 1.0
+            x[i] = (a + noise * (if i < 840 { 0.04 } else { 0.005 })).to_f32()
+        }
+        let y = run(x, 0.0, 1.6, 15)
+        for h in 1..21 {
+            let hz = h.to_f64() * f0
+            if hz >= 2750.0 && hz < 4600.0 {
+                let gain = window_level_db(y, hz, 3200 + DELAY, 9600) - window_level_db(x, hz, 3200, 9600)
+                // 第20倍音は加えていない。そこに含まれる弱い雑音の電力も10倍未満。
+                assert gain < 10.0
+            }
+        }
+    }
+}
+
+test "発声後の小さな息を背景と誤認して絞らず音量も揺らさない" {
+    let x = voice(96000, 195.0, 1.0)
+    let seed: u64 = 37
+    for i in 24000..96000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        x[i] = 0.0007 * (seed.to_f32() / 1073741824.0 - 1.0)
+    }
+    let y = run(x, 0.0, 1.6, 15)
+    // 声が止まってから300 ms待ち、50 msごとに5 ms窓の電力比を比較。
+    for k in 16..39 {
+        let low = 10.0f32
+        let high = 0.0f32
+        for j in 0..10 {
+            let first = k * 2400 + j * 240
+            let input = 0.0f32
+            let output = 0.0f32
+            for i in first..first + 240 {
+                input += x[i] * x[i]
+                output += y[i + DELAY] * y[i + DELAY]
+            }
+            low = std.f32.min(low, output / input)
+            high = std.f32.max(high, output / input)
+        }
+        // ほぼ平坦な弱い非周期音。前に大きな声があっても±1 dB以内。
+        assert low > 0.795
+        assert high < 1.258
+        assert high < low * 1.26
+    }
+}
+
+test "母音の直後の無声摩擦に直前の共鳴を残さない" {
+    // 同じ声道の履歴から無音と摩擦音へ切り替え、残響を差し引いて比較する。
+    for hz in [110.0f64, 165.0, 205.0, 275.0, 350.0] {
+        let old = voice(12000, hz, 1.0)
+        let quiet: Vec<f32> = Vec.filled(12000, 0.0)
+        let x: Vec<f32> = Vec.filled(12000, 0.0)
+        let seed: u64 = 13
+        for i in 0..9600 {
+            let fade = std.f32.min(1.0, (9600 - i).to_f32() / 96.0)
+            quiet[i] = old[i] * fade
+            x[i] = quiet[i]
+        }
+        // 多数の非整数倍成分を重ねて広い帯域の弱い摩擦音を作る。
+        for k in 0..36 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let phase = seed.to_f64() / 2147483648.0
+            let f = 2200.0 + 149.0 * k.to_f64() + 110.0 * phase
+            for j in 0..1200 {
+                x[9600 + j] += (0.001 * std.f64.sin(std.f64.TAU * (f * j.to_f64() / SR + phase))).to_f32()
+            }
+        }
+        for amount in [1.5f32, 1.6] {
+            let a = run(quiet, 0.0, amount, 15)
+            let b = run(x, 0.0, amount, 15)
+            let source = 0.0f32
+            let output = 0.0f32
+            for i in 9600..10080 {
+                let change = b[i + DELAY] - a[i + DELAY]
+                output += change * change
+                source += x[i] * x[i]
+            }
+            let ratio = output / source
+            provide { std.sys.Host } { std.sys.Stdio.eprintln("f0=$hz formant=$amount power=$ratio") }
+            assert ratio < 2.0
+            assert ratio > 0.5
+        }
+    }
+}
+
+test "帯域を制限した非周期音に5msごとの電力の谷を作らない" {
+    // 8kHz以下を通す窓付きsincで白色雑音の帯域を制限。白色のままでは摩擦経路を通らない。
+    let seed = 53u64
+    let x: Vec<f32> = []
+    let taps: [f32; 49] = [0.0; 49]
+    for i in 0..49 {
+        let t = std.f64.PI * (i.to_f64() - 24.0)
+        let h = if i == 24 { 1.0/3.0 } else { std.f64.sin(t/3.0) / t }
+        taps[i] = (h * (0.5 + 0.5 * std.f64.cos(t / 24.0))).to_f32()
+    }
+    let noise: Vec<f32> = []
+    for i in 0..108048 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        noise.push(0.06 * (seed.to_f32() / 1073741824.0 - 1.0))
+    }
+    for i in 0..108000 {
+        let sum = 0.0f32
+        for j in 0..49 { sum += taps[j] * noise[i+j] }
+        x.push(sum)
+    }
+    for amount in [1.5f32, 1.6] {
+        let y = run(x, 0.0, amount, 128)
+        // 立ち上がりを除き、無声の継ぎ目と同期する電力変動の振幅を測る。
+        let re = 0.0
+        let im = 0.0
+        let total = 0.0
+        for i in 12000..108000 {
+            let phase = std.f64.TAU * (i % 240).to_f64() / 240.0
+            let power = (y[i] * y[i]).to_f64()
+            total += power
+            re += power * std.f64.cos(phase)
+            im += power * std.f64.sin(phase)
+        }
+        let depth = 2.0 * std.f64.sqrt(re * re + im * im) / total
+        provide { std.sys.Host } { std.sys.Stdio.eprintln("depth=$depth") }
+        assert depth < 0.10
+    }
+}
+
+test "有声母音で周期同期へ移り、ピッチ変更と等倍時に元経路へ戻る" {
+    // 分割一致だけでは両経路の一方が常に無効でも通る。定常に達した時点で選択を確認。
+    for f0 in [110.0f64, 137.0, 180.0] {
+        let x = voice(57600, f0, 1.0)
+        let c = Changer.new(48000)
+        let y: [f32; 240] = [0.0; 240]
+        for step in 0..6 {
+            let pitch = if step == 2 { 2.0 } else { 0.0 }
+            let formant = if step == 0 || step == 5 { 0.0 } else { 1.6 }
+            c.set(pitch, formant)
+            for block in 0..40 {
+                let i = (step * 40 + block) * 240
+                c.push(x[i..i+240])
+                c.pull(mut y, c.pushed.to_f64())
+                for j in 0..240 { assert y[j].is_finite() && y[j].abs() <= 1.0 }
+            }
+            if pitch == 0.0 && formant > 0.0 {
+                assert c.share > 0.8
+                assert (c.velocity - c.formant).abs() < 0.0001
+            } else {
+                assert c.share < 0.0001
+            }
+        }
+    }
+}
+
+test "周期同期とピッチ変換の切り替えで段差や短時間の音量落ちを作らない" {
+    // 定常母音を途切れさせず200 msごとに設定だけを切り替える。
+    for f0 in [110.0f64, 193.0, 307.0] {
+        let x = voice(76800, f0, 1.0)
+        let y: Vec<f32> = Vec.filled(76800, 0.0)
+        let c = Changer.new(48000)
+        let pitches = [0.0f32, 2.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0]
+        let formants = [1.6f32, 1.6, 1.6, 1.6, 1.6, 0.0, 1.5, 1.6]
+        for step in 0..8 {
+            c.set(pitches[step], formants[step])
+            let start = step * 9600
+            let jump = 0.0f32
+            let low = 1000.0f32
+            let high = 0.0f32
+            for block in 0..40 {
+                let i = start + block * 240
+                let end = i + 240
+                c.push(x[i..end])
+                c.pull(mut y[i..end], end.to_f64())
+            }
+            if step == 0 { continue }
+            // 20 ms 窓なら最低音でも2周期を含む。切替境界そのものも検査する。
+            for window in 0..10 {
+                let power = 0.0f32
+                let i = start + window * 960
+                for j in i..i+960 {
+                    jump = std.f32.max(jump, (y[j] - y[j-1]).abs())
+                    power += y[j] * y[j]
+                }
+                low = std.f32.min(low, power)
+                high = std.f32.max(high, power)
+            }
+            // 入力ピークの1/4以上の段差と、窓間で約3 dB以上の電力差を検出する。
+            assert jump < 0.075
+            assert low > 0.0 && high < 2.0 * low
         }
     }
 }

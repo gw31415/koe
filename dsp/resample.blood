@@ -32,6 +32,8 @@ pub fn Band.new(step: f64) -> Band {
     Band { cutoff: cutoff.to_f32(), radius: std.f64.ceil(10.0 / cutoff).to_u32() }
 }
 
+@inline(always)
+@overflow(wrap)
 pub fn Kernel.read(k: Kernel, ring: [f32], at: f64, band: Band) -> f32 {
     if !(at >= 0.0) { return 0.0 }
     let i = at.to_u64()
@@ -42,13 +44,22 @@ pub fn Kernel.read(k: Kernel, ring: [f32], at: f64, band: Band) -> f32 {
     let center = (radius - 1).to_f64() + frac
     let step = 256.0 * band.cutoff.to_f64()
     let sum: f32 = 0.0
-    for j in 0..2 * radius {
+    for pair in 0..radius {
+        let j = pair * 2
         let x = (j.to_f64() - center).abs() * step
-        if x >= 2560.0 { continue }
-        let index = x.to_u64()
-        let t = (x - index.to_f64()).to_f32()
-        let weight = k.table[index] + t * (k.table[index + 1] - k.table[index])
-        sum += ring[(first + j) & MASK] * weight
+        let y = ((j + 1).to_f64() - center).abs() * step
+        if x < 2560.0 {
+            let index = x.to_u64()
+            let t = (x - index.to_f64()).to_f32()
+            let weight = k.table[index] + t * (k.table[index + 1] - k.table[index])
+            sum += ring[(first + j) & MASK] * weight
+        }
+        if y < 2560.0 {
+            let index = y.to_u64()
+            let t = (y - index.to_f64()).to_f32()
+            let weight = k.table[index] + t * (k.table[index + 1] - k.table[index])
+            sum += ring[(first + j + 1) & MASK] * weight
+        }
     }
     sum * band.cutoff
 }

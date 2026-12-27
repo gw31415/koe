@@ -39,6 +39,7 @@ pub struct Analysis {
     priv look: u64
     pub next: u64
     pub voiced: bool
+    pub periodicity: f32
     pub period: f32
     pub mark_count: u64
     priv chain_start: u64
@@ -74,6 +75,7 @@ pub fn Analysis.new(rate: f64, look: u64) -> Analysis {
         look,
         next: 0,
         voiced: false,
+        periodicity: 0.0,
         period: 320.0,
         mark_count: 0,
         chain_start: 0,
@@ -109,6 +111,7 @@ pub fn Analysis.newest_mark_at_or_before(a: Analysis, bound: f64) -> Option<f64>
 }
 
 /// 入力を 1 サンプル進める。
+@inline(always)
 pub fn Analysis.step(mut a: Analysis, ring: [f32]) {
     let i = a.next
     a.next += 1
@@ -136,6 +139,7 @@ priv fn Analysis.estimate(mut a: Analysis, i: u64) {
     if i < 2 * window { return }
     let level = energy(a.hp, i + 1 - window, window, MASK) / window.to_f32()
     if level < 4.0e-6 {
+        a.periodicity = 0.0
         a.voiced = false
         a.double_lag_count = 0
         a.reanchor = false
@@ -145,6 +149,9 @@ priv fn Analysis.estimate(mut a: Analysis, i: u64) {
     let lag = a.coarse(a.next / a.stride - 1)
     // 粗い探索だけが一瞬外れてもマークの鎖を切らない。無音は上の音量判定で即座に落とす。
     let (period, r) = if lag == 0 { (0.0f32, 0.0f32) } else { a.refine(i, a.stride * lag) }
+    // 安定した周期への復帰は約20ms、崩れたときは約3msで追う。
+    let response = if r > a.periodicity { 0.065f32 } else { 0.36f32 }
+    a.periodicity += response * (r - a.periodicity)
     if a.voiced && r < 0.75 { a.reanchor = true }
     let threshold: f32 = if a.voiced { VOICE_OFF } else { VOICE_ON }
     if period == 0.0 || r < threshold {
@@ -379,6 +386,18 @@ priv fn correlation(x: [f32], u0: u64, v0: u64, len: u64, mask: u64, both: bool)
     let uu = std.simd.f32x4.splat(0.0)
     let vv = std.simd.f32x4.splat(0.0)
     let k: u64 = 0
+    let u_start = u0 & mask
+    let v_start = v0 & mask
+    if u_start + len <= mask + 1 && v_start + len <= mask + 1 {
+        while k + 4 <= len {
+            let u = std.simd.f32x4.load_slice(x, u_start + k)
+            let v = std.simd.f32x4.load_slice(x, v_start + k)
+            uv = std.simd.f32x4.fma(u, v, uv)
+            uu = std.simd.f32x4.fma(u, u, uu)
+            if both { vv = std.simd.f32x4.fma(v, v, vv) }
+            k += 4
+        }
+    }
     while k + 4 <= len {
         let u = load4(x, u0 + k, mask)
         let v = load4(x, v0 + k, mask)

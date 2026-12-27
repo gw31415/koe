@@ -54,15 +54,37 @@ pub fn zero_time_stamp(state: u64, device: u32, out_sample: u64, out_host: u64, 
 /// 1 語に「何周目か」と標本を詰める。読み手は周が合うときだけ使うので、書かれていない所や
 /// 古い周は無音になり、書き手と読み手の間に順序の約束も要らない。
 @overflow(wrap)
-fn transfer(state: u64, write: bool, first: i64, frames: u32, buffer: u64) needs { std.Unsafe } {
+fn transfer(state: u64, epoch: u32, write: bool, first: i64, frames: u32, buffer: u64) needs { std.Unsafe } {
     let count: u64 = if frames.to_u64() < RING_FRAMES { frames.to_u64() } else { RING_FRAMES }
+    let salt: u64 = epoch.to_u64() * 0x9E3779B9u64
+    // Inside one lap the stamp and base pointer are constant. Keep the
+    // wrap and negative-timestamp cases on the checked path below.
+    if first >= 0i64 {
+        let start = first.to_u64()
+        let offset = start & (RING_FRAMES - 1u64)
+        if offset + count <= RING_FRAMES {
+            let base = state + AT_RING + offset * 8u64
+            let stamp = ((start / RING_FRAMES) + salt) << 32
+            if write {
+                for i in 0u64..count {
+                    wr64(base + i * 8u64, stamp | rd32(buffer + i * 4u64).to_u64())
+                }
+            } else {
+                for i in 0u64..count {
+                    let word = rd64(base + i * 8u64)
+                    wr32(buffer + i * 4u64, if word >> 32 == stamp >> 32 { word.to_u32() } else { 0u32 })
+                }
+            }
+            return
+        }
+    }
     for i in 0u64..count {
         let t: i64 = first + i.to_i64()
         let at: u64 = buffer + i * 4u64
         if t >= 0i64 {
             let time: u64 = t.to_u64()
             let slot: u64 = state + AT_RING + (time & (RING_FRAMES - 1u64)) * 8u64
-            let lap: u64 = (time / RING_FRAMES) & 0xFFFF_FFFFu64
+            let lap: u64 = ((time / RING_FRAMES) + salt) & 0xFFFF_FFFFu64
             if write {
                 wr64(slot, (lap << 32) | rd32(at).to_u64())
             } else {
@@ -82,13 +104,20 @@ pub fn do_io(state: u64, device: u32, operation: u32, frames: u32, cycle: u64, b
     if operation == OP_WRITE_MIX {
         write_mix(state, rdf64(cycle + 144u64).to_i64(), frames, buffer)
     } else if operation == OP_READ_INPUT {
-        if Sys.current(state + AT_CONTROL) == OFF {
+        let snapshot = Sys.read_epoch(state + AT_CONTROL)
+        if snapshot == OFF {
             let _ = Sys.memset(buffer, 0, frames.to_u64() * 4)
             return OK
         }
+        let epoch = snapshot.to_u32()
         let first = rdf64(cycle + 80u64).to_i64()
         let advance = Sys.advance(state + AT_MONITOR, first, rd64(state + AT_NEXT), frames)
-        transfer(state, false, first + advance.to_i64(), frames, buffer)
+        transfer(state, epoch, false, first + advance.to_i64(), frames, buffer)
+        // A lease could have changed between sampling the epoch and reading
+        // the mix. Never publish the old ring to a replacement controller.
+        if Sys.epoch(state + AT_CONTROL) != epoch {
+            let _ = Sys.memset(buffer, 0, frames.to_u64() * 4)
+        }
     }
     OK
 }
@@ -129,6 +158,7 @@ fn render(mut p: dsp.Processor, mix: u64, buffer: u64, frames: u64) {
 
 // WriteMix は全クライアントの合計に対して 1 回。ReadInput は何回読んでも同じ変換済み音声。
 fn write_mix(state: u64, first: i64, frames: u32, buffer: u64) needs { std.Unsafe, Sys, ProcessorFns } {
+    let epoch = Sys.epoch(state + AT_CONTROL)
     let mix = Sys.current(state + AT_CONTROL)
     let n = frames.to_u64()
     if mix == OFF {
@@ -138,12 +168,13 @@ fn write_mix(state: u64, first: i64, frames: u32, buffer: u64) needs { std.Unsaf
         let bytes = std.mem.size_of<dsp.Processor>()
         let initial = state + AT_TEMPLATE
         let active = initial + bytes
-        if first < 0 || rd64(state + AT_NEXT) != first.to_u64() {
+        if rd32(state + AT_EPOCH) != epoch || first < 0 || rd64(state + AT_NEXT) != first.to_u64() {
+            wr32(state + AT_EPOCH, epoch)
             let _ = Sys.copy(active, initial, bytes)
         }
         ProcessorFns.render(ProcessorFns.render_fn().raw(), active, mix, buffer, n)
     }
-    transfer(state, true, first, frames, buffer)
+    transfer(state, epoch, true, first, frames, buffer)
     // Do not advertise the next block until all of its samples are in the ring.
     if mix != OFF { wr64(state + AT_NEXT, (first + n.to_i64()).to_u64()) }
 }

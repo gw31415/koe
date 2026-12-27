@@ -35,6 +35,12 @@ priv fn Resonator.step(mut r: Resonator, x: f32) -> f32 {
 pub struct Resonance {
     priv mid: Resonator
     priv upper: Resonator
+    priv body: Resonator
+    priv body_power: f32
+    priv presence_power: f32
+    priv nasal: Resonator
+    priv presence: Resonator
+    priv clarity: f32
     priv amount: f32
     priv power: f32
     priv mid_power: f32
@@ -44,14 +50,17 @@ pub struct Resonance {
 pub fn Resonance.new() -> Resonance {
     Resonance {
         mid: Resonator.new(1000.0, 2.0), upper: Resonator.new(1850.0, 2.0),
-        amount: 0.0, power: 0.0, mid_power: 0.0, upper_power: 0.0,
+        body: Resonator.new(780.0, 1.5), body_power: 0.0, presence_power: 0.0,
+        nasal: Resonator.new(1200.0, 1.6), presence: Resonator.new(2800.0, 1.6),
+        clarity: 0.0, amount: 0.0, power: 0.0, mid_power: 0.0, upper_power: 0.0,
     }
 }
 
+@inline(always)
 pub fn Resonance.mix(mut r: Resonance, low: f32, rest: f32, target: f32) -> f32 {
     let x = low + rest
-    if target == 0.0 && r.amount < 0.00001 {
-        if r.power != 0.0 || r.amount != 0.0 { r = Resonance.new() }
+    if target == 0.0 && r.amount < 0.00001 && r.clarity < 0.00001 {
+        if r.power != 0.0 || r.amount != 0.0 || r.clarity != 0.0 { r = Resonance.new() }
         return x
     }
     // 保護した低次倍音はそのまま。切り替えは約 3ms、音量比は約 15ms で追従する。
@@ -66,5 +75,86 @@ pub fn Resonance.mix(mut r: Resonance, low: f32, rest: f32, target: f32) -> f32 
     let balance = r.mid_power / (r.mid_power + r.upper_power + 1.0e-12)
     let scale = room * std.f32.min(1.0, 2.0 * balance)
     r.amount += (target * scale - r.amount) / 144.0
-    x + r.amount * (0.2 * upper - 0.33 * mid)
+    // 既存補正が最大のときは重ねず、中間域で有声音の抜けを保つ。
+    // 上の帯域が既に強い場合は持ち上げを控える。
+    let nasal = r.nasal.step(rest)
+    let presence = r.presence.step(rest)
+    r.clarity += (4.0 * target * (1.0 - target) - r.clarity) / 144.0
+    let shaped = x + r.amount * (0.2 * upper - 0.33 * mid)
+    // 伸ばした母音で中低域が抜けの帯域を覆う場合だけ、約30msで追従。
+    let body = r.body.step(rest)
+    r.body_power += (body * body - r.body_power) / 1440.0
+    r.presence_power += (presence * presence - r.presence_power) / 1440.0
+    let excess = std.f32.max(0.0, r.body_power - 4.0 * r.presence_power)
+    let mask = excess / (r.body_power + 0.04 * r.power + 1.0e-10)
+    let clear = shaped + r.clarity * mask * (0.42 * presence - 0.26 * body)
+    clear + r.clarity * (0.27 * presence * (0.5 + 0.5 * balance) - 0.18 * nasal * room)
+}
+
+/// 同じ時刻の入力と出力の帯域パワーを比較する。入力の波形は混ぜない。
+@repr(C)
+priv struct EnvelopeBand {
+    priv source: Resonator
+    priv output: Resonator
+    priv band_power: f32
+    priv source_meter: Resonator
+    priv output_meter: Resonator
+    priv dry: f32
+    priv wet: f32
+}
+
+priv fn EnvelopeBand.new(hz: f64) -> EnvelopeBand {
+    EnvelopeBand {
+        band_power: 0.0,
+        source: Resonator.new(hz, 4.0), output: Resonator.new(hz, 4.0),
+        source_meter: Resonator.new(hz, 3.5), output_meter: Resonator.new(hz, 3.5),
+        dry: 0.0, wet: 0.0,
+    }
+}
+
+priv fn EnvelopeBand.delta(mut b: EnvelopeBand, source: f32, output: f32, floor: f32) -> f32 {
+    let a = b.source.step(source)
+    let y = b.output.step(output)
+    // 計測側だけ2段にして、強い隣接倍音の漏れを抑える。パワーは約12.5msで追従。
+    let da = b.source_meter.step(a)
+    let dy = b.output_meter.step(y)
+    b.dry += (da * da - b.dry) / 600.0
+    b.wet += (dy * dy - b.wet) / 600.0
+    b.band_power += (a * a + y * y - b.band_power) / 600.0
+    let focus = std.f32.min(1.0, 2.4 * (b.dry + b.wet) / (b.band_power + 1.0e-9))
+    let ratio = (b.dry - b.wet) / (b.dry + b.wet + floor + 1.0e-9)
+    y * focus * std.f32.max(-0.58, std.f32.min(0.75, ratio))
+}
+
+@repr(C)
+pub struct VowelEnvelope {
+    priv total: f32
+    priv lower: EnvelopeBand
+    priv middle: EnvelopeBand
+    priv upper: EnvelopeBand
+    priv edge: EnvelopeBand
+    priv high: EnvelopeBand
+    priv amount: f32
+}
+
+pub fn VowelEnvelope.new() -> VowelEnvelope {
+    VowelEnvelope {
+        total: 0.0,
+        lower: EnvelopeBand.new(780.0), middle: EnvelopeBand.new(1100.0),
+        upper: EnvelopeBand.new(1460.0), high: EnvelopeBand.new(1810.0), edge: EnvelopeBand.new(2240.0), amount: 0.0,
+    }
+}
+
+pub fn VowelEnvelope.mix(mut e: VowelEnvelope, source: f32, output: f32, target: f32) -> f32 {
+    if target == 0.0 && e.amount < 0.00001 {
+        if e.amount != 0.0 { e = VowelEnvelope.new() }
+        return output
+    }
+    e.amount += (target - e.amount) / 240.0
+    // 弱い帯域で隣の共鳴に反応しすぎないよう、全体のパワーに応じた下限を置く。
+    e.total += (source * source + output * output - e.total) / 600.0
+    let floor = 0.0001 * e.total
+    let low = e.lower.delta(source, output, floor) + e.middle.delta(source, output, floor)
+    let high = e.upper.delta(source, output, floor) + e.high.delta(source, output, floor)
+    output + e.amount * (low + high + e.edge.delta(source, output, floor))
 }

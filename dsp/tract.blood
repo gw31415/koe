@@ -1,0 +1,654 @@
+namespace dsp
+
+/// Pitch が等倍なら、各周期の波形を切り直さず、声道の伝達特性だけを移せる。
+/// 48 kHz に変換した後の履歴を使うため、入力レートが異なっても同じ設計でよい。
+const TRACT_HOP: u64 = 72
+const TRACT_TAPS: u64 = 256
+
+@repr(C)
+pub struct VocalTract {
+    priv prev_re: [f32; 192]
+    priv prev_im: [f32; 192]
+    priv history: [f32; 1024]
+    priv pos: u64
+    priv tick: u64
+    priv window: [f32; 1024]
+    priv cosine: [f32; 1024]
+    priv wide: [f32; 10]
+    priv smooth: [f32; 10]
+    priv last: [f32; 90]
+    priv gain: [f32; 90]
+    priv taps: [f32; 256]
+    priv delta: [f32; 256]
+    priv input: f32
+    priv output: f32
+    priv instant: f32
+    priv fast: f32
+    priv slow: f32
+    priv speech: f32
+    priv oral: f32
+    priv air_power: f32
+    priv unvoiced: f32
+    priv friction: f32
+    priv near: f32
+    priv far: f32
+    priv crest: f32
+    priv hiss: f32
+    priv reference: f32
+    priv start_weight: f32
+    priv pause: f32
+    priv isolated: f32
+    priv edge: f32
+    priv burst_tail: f32
+    priv release: f32
+    priv attack: f32
+    priv high: f32
+    priv step: f32
+    priv guard: f32
+    priv previous: f32
+    priv amount: f32
+    priv brightness: f32
+    pub shaped_air: f32
+    pub texture: f32
+    pub lag: u64
+}
+
+// Hann 窓を掛けた sinc。両側を含む重みの和を 1 にそろえる。
+priv fn smoothing(width: f64) -> [f32; 10] {
+    let smooth: [f32; 10] = [0.0; 10]
+    smooth[0] = 1.0
+    let total = 1.0f32
+    for k in 1..10 {
+        let w = std.f64.PI * k.to_f64() / width
+        smooth[k] = (std.f64.sin(w) / w * (0.5 + 0.5 * std.f64.cos(std.f64.PI * k.to_f64() / 10.0))).to_f32()
+        total += 2.0 * smooth[k]
+    }
+    for k in 0..10 { smooth[k] /= total }
+    smooth
+}
+
+pub fn VocalTract.new(rate: f64, delay: u64) -> VocalTract {
+    let window: [f32; 1024] = [0.0; 1024]
+    let cosine: [f32; 1024] = [0.0; 1024]
+    // 窓の頂点を後ろに置き、母音が切り替わったときの追従の遅れを抑える。
+    for i in 0..1024 {
+        let phase = std.f64.min(i.to_f64() / 850.0, (1024 - i).to_f64() / 174.0)
+        window[i] = (0.5 - 0.5 * std.f64.cos(std.f64.PI * phase)).to_f32()
+        cosine[i] = std.f64.cos(std.f64.TAU * i.to_f64() / 1024.0).to_f32()
+    }
+    let smooth = smoothing(4.25)
+    let wide = smoothing(7.8)
+    VocalTract {
+        prev_re: [0.0; 192], prev_im: [0.0; 192],
+        history: [0.0; 1024], pos: 0, tick: 0, window, cosine, smooth, wide,
+        brightness: 0.0, shaped_air: 0.0, texture: 0.0, last: [0.0; 90], gain: [0.0; 90], taps: [0.0; 256], delta: [0.0; 256], amount: 0.0,
+        instant: 0.0, fast: 0.0, slow: 0.0,
+        oral: 0.0, air_power: 0.0, unvoiced: 0.0, speech: 0.0, friction: 0.0, near: 0.0, far: 0.0, crest: 0.0, hiss: 0.0, reference: 0.0, start_weight: 0.0, pause: 0.0, isolated: 0.0, edge: 0.0, burst_tail: 0.0,
+        release: 0.0, attack: 0.0, guard: 0.0, high: 0.0, step: 0.0, previous: 0.0,
+        input: 0.0, output: 0.0,
+        // 既存の遅延の中で、sinc 補間に必要な標本を残して先読みする。
+        lag: std.f64.clamp((delay.to_f64() - 11.0) / rate, 1.0, 72.0).to_u64(),
+    }
+}
+
+/// 1024 点の解析と 512 点のフィルター設計に兼用。逆変換の正規化は呼び出し側。
+priv fn fft(mut re: [f32], mut im: [f32], cosine: [f32], inverse: bool) {
+    let n = re.len()
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n / 2
+        while (j & bit) != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j ^= bit
+        if i < j {
+            let x = re[i]
+            let y = im[i]
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = x
+            im[j] = y
+        }
+    }
+    let half: u64 = 1
+    let offset: u64 = if inverse { 768 } else { 256 }
+    while half < n {
+        let step = 512 / half
+        let start: u64 = 0
+        while start < n {
+            for k in 0..half {
+                let a = start + k
+                let b = a + half
+                let c = cosine[k * step]
+                let s = cosine[(k * step + offset) & 1023]
+                let x = re[b] * c - im[b] * s
+                let y = re[b] * s + im[b] * c
+                re[b] = re[a] - x
+                im[b] = im[a] - y
+                re[a] += x
+                im[a] += y
+            }
+            start += 2 * half
+        }
+        half *= 2
+    }
+}
+
+// 直近 5 ms と 1 周期前の差分波形を比較。基本周期が保たれたまま
+// 共鳴が移る場合は、有声判定の周期性だけでは変化を捉えにくい。
+priv fn VocalTract.motion(v: VocalTract, f0: f32) -> f32 {
+    let lag = (48000.0 / f0 + 0.5).to_u64()
+    let err = 0.0f32
+    let power = 0.0f32
+    for i in 0..240 {
+        let j = v.pos + 1023 - i
+        let x = v.history[j & 1023] - v.history[(j - 1) & 1023]
+        let y = v.history[(j - lag) & 1023] - v.history[(j - lag - 1) & 1023]
+        err += (x - y) * (x - y)
+        power += x * x + y * y
+    }
+    std.f32.clamp((err / (power + 1.0e-9) - 0.020) * 5.0, 0.0, 1.0)
+}
+
+// 重なりのある3領域で声道包絡の重心とエネルギーの比を求める。
+// 隣り合う山の強さが入れ替わっても、重心は連続して変わる。
+priv fn tract_centers(env: [f32], f0: f32) -> [f32; 5] {
+    let centers: [f32; 3] = [0.0; 3]
+    let mass: [f32; 3] = [0.0; 3]
+    for j in 6..84 {
+        let hz = j.to_f32() * 46.875
+        let amp = std.f32.exp2(2.0 * env[j])
+        let short = std.f32.clamp((hz - 1.28 * f0) / 160.0, 0.0, 1.0)
+        let b1 = std.f32.clamp((1120.0 - hz) / 230.0, 0.0, 1.0) * short
+        let b2 = std.f32.clamp((hz - 940.0) / 270.0, 0.0, 1.0) * std.f32.clamp((2470.0 - hz) / 350.0, 0.0, 1.0)
+        let b3 = std.f32.clamp((hz - 2180.0) / 420.0, 0.0, 1.0) * std.f32.clamp((3840.0 - hz) / 550.0, 0.0, 1.0)
+        let weight: [f32; 3] = [b1, b2, b3]
+        for l in 0..3 {
+            mass[l] += weight[l] * amp
+            centers[l] += weight[l] * amp * hz
+        }
+    }
+    let r1 = std.f32.clamp(centers[0] / (mass[0] + 1.0e-12), 340.0, 1050.0)
+    let r2 = std.f32.clamp(centers[1] / (mass[1] + 1.0e-12), 1050.0, 2350.0)
+    let r3 = std.f32.clamp(centers[2] / (mass[2] + 1.0e-12), 2350.0, 3750.0)
+    [r1, r2, r3, mass[1] / (mass[0] + 1.0e-8), mass[2] / (mass[1] + 1.0e-9)]
+}
+
+/// 倍音の間の谷を包絡と誤認しないよう、平滑化で低くなった山を戻してから再推定する。
+priv fn VocalTract.update(mut v: VocalTract, ratio: f32, f0: f32, tracking: f32, reliability: f32, voiced: f32) {
+    let re: [f32; 1024] = [0.0; 1024]
+    let im: [f32; 1024] = [0.0; 1024]
+    for i in 0..1024 { re[i] = v.history[(v.pos + i) & 1023] * v.window[i] }
+    fft(mut re, mut im, v.cosine, false)
+    let motion = v.motion(f0)
+    let follow = std.f32.max(motion, tracking)
+    let peak: [f32; 192] = [0.0; 192]
+    let env: [f32; 192] = [0.0; 192]
+    let density: [f32; 192] = [0.0; 192]
+    let aligned: [f32; 192] = [0.0; 192]
+    let ceiling = 0.0f32
+    for k in 192..512 { ceiling += re[k]*re[k]+im[k]*im[k] }
+    let total = 0.0f32
+    let bass = 0.0f32
+    let body = 0.0f32
+    for k in 0..192 {
+        let power = re[k] * re[k] + im[k] * im[k]
+        density[k] = power
+        // 直前の複素振幅を最寄りの倍音の周波数で1ホップ分進める。
+        // 一致度は包絡補正の重みにだけ使い、時間波形は重ねない。
+        let h = (k.to_f32() * 46.875 / f0 + 0.5).to_u64()
+        // 1.536 = TRACT_HOP * 1024 / 48000。
+        let angle = (h.to_f32() * f0 * 1.536 + 0.5).to_u64()
+        let c = v.cosine[angle & 1023]
+        let s = v.cosine[(angle + 768) & 1023]
+        let a = v.prev_re[k] * c - v.prev_im[k] * s
+        let b = v.prev_re[k] * s + v.prev_im[k] * c
+        let cross = 2.0 * (re[k] * a + im[k] * b) / (power + a * a + b * b + 1.0e-10)
+        aligned[k] = power * std.f32.clamp((cross - 0.4) * 1.85, 0.0, 1.0)
+        v.prev_re[k] = re[k]
+        v.prev_im[k] = im[k]
+        total += power
+        if k < 10 { bass += power }
+        if k >= 12 && k < 72 { body += power }
+        // 1 - 0.97 z^-1 のプリエンファシス。
+        peak[k] = std.f32.sqrt(power * (1.9409 - 1.94 * v.cosine[k]) + 1.0e-15)
+        env[k] = peak[k]
+    }
+    // 高い声では間隔の広い倍音を共鳴の山と誤認しやすいので、
+    // 包絡を取る幅を広げる。振幅のまま反復し、深い谷への追従を抑える。
+    let mix = std.f32.clamp((f0 - 330.0) / 115.0, 0.0, 1.0)
+    let kernel: [f32; 10] = [0.0; 10]
+    for k in 0..10 { kernel[k] = v.smooth[k] + mix * (v.wide[k] - v.smooth[k]) }
+    for _ in 0..3 {
+        for i in 0..192 { re[i] = std.f32.max(env[i], peak[i]) }
+        for i in 0..192 {
+            let sum = kernel[0] * re[i]
+            for k in 1..10 {
+                let lo = if i < k { k - i } else { i - k }
+                sum += kernel[k] * (re[lo] + re[std.num.min(191, i + k)])
+            }
+            env[i] = sum
+        }
+    }
+    for i in 0..192 { env[i] = std.f32.log2(std.f32.max(1.0e-8, env[i])) }
+    // 周期が確定していない発声の冒頭でも、中域に山があれば包絡を移す。
+    // ただし、ほぼ単音や低域しかない入力では声道を推定しない。
+    let maximum = 0.0f32
+    for k in 11..64 {
+        maximum = std.f32.max(maximum, density[k - 1] + density[k] + density[k + 1] + density[k + 2])
+    }
+    let focus = std.f32.clamp((maximum / (total + 1.0e-8) - 0.11) / 0.16, 0.0, 1.0)
+    let strongest = maximum
+    for k in 64..190 {
+        strongest = std.f32.max(strongest, density[k - 1] + density[k] + density[k + 1] + density[k + 2])
+    }
+    let tonal = std.f32.clamp((strongest / (total + 1.0e-8) - 0.75) * 5.0, 0.0, 1.0)
+    v.isolated = tonal
+    let air_band = 0.0f32
+    let upper = ceiling
+    for k in 96..192 { air_band += density[k] }
+
+    let shaped = std.f32.clamp((air_band/(air_band+upper+1.0e-7)-0.45)/0.22,0.0,1.0)
+    let bright = std.f32.clamp((air_band/(total+1.0e-7)-0.23)/0.26,0.0,1.0)
+    // 高域で切られただけの広帯域雑音と、摩擦帯域に山を持つ息を分ける。
+    // 等幅の低側と高側を数窓で比較してランダムな偏りをならす。
+    v.brightness = std.f32.max(0.97 * v.brightness, v.brightness + (air_band / (total + 1.0e-7) - v.brightness) * 0.38)
+    let prominence = std.f32.clamp((v.brightness - 0.50) * 6.0, 0.0, 1.0)
+    let level_air = std.f32.clamp((v.far - 0.0000005) * 400000.0, 0.0, 1.0)
+    v.shaped_air = shaped*bright*(1.0-tonal)*prominence*level_air
+    let centered = 1.0e-8f32
+    let focus_power = 0.0f32
+    for k in 20..80 {
+        let e = density[k]*k.to_f32()*k.to_f32()
+        centered += e
+        focus_power = std.f32.max(focus_power,e)
+    }
+    let contrast = std.f32.clamp((focus_power/centered-0.115)/0.065,0.0,1.0)
+    let supported = std.f32.clamp((centered/(total+1.0e-8)-4.0)/10.0,0.0,1.0)
+    let richness = std.f32.max(contrast*supported,std.f32.clamp((body/(total+1.0e-8)-0.19)/0.14,0.0,1.0))
+    let range = std.f32.clamp((435.0-f0)/120.0,0.0,1.0)
+    v.texture = std.f32.max(richness,0.90*v.texture)*range*(1.0-tonal)
+    let onset = std.f32.clamp(v.attack * 16.0 - 0.09, 0.0, 1.0)
+    // 無声から有声になる直後は、接近した共鳴を少し広く離す。
+    let unvoiced = std.f32.clamp(1.0 - voiced, 0.0, 1.0)
+    let burst = std.f32.max(onset, unvoiced)
+    v.release += (burst - v.release) * (if burst > v.release { 0.337 } else { 0.01613 })
+    let start = std.f32.clamp((v.release - 0.02) * 2.6, 0.0, 1.0)
+    let resonance = focus * std.f32.clamp((580.0 - f0) / 230.0, 0.0, 1.0)
+    let presence = std.f32.clamp(body / (bass + 1.0e-8) * 100.0, 0.0, 1.0)
+    // 安定した有声音では、基音が支配的でも弱い倍音を持つ高い声を単音扱いしない。
+    let confidence = std.f32.max(reliability, (1.0 - tonal) * std.f32.max(onset, resonance)) * presence
+    // E(f / ratio) / E(f) を対数振幅で求める。声源の傾斜まで動かして
+    // 倍音全体を持ち上げないよう、倍率に応じた傾斜分を除く。
+    let octaves = std.f32.log2(ratio)
+    let centers = tract_centers(env, f0)
+    let r1 = centers[0]
+    let r2 = centers[1]
+    let r3 = centers[2]
+    let gap = r3 - r1
+    let crowd = std.f32.clamp((0.54 - (r2 - r1) / gap) * 6.5, 0.0, 1.0)
+    let broad = std.f32.clamp((r1 - 455.0) / 130.0, 0.0, 1.0) * std.f32.clamp(centers[3] * 9.0, 0.0, 1.0)
+    let fullness = std.f32.clamp((body / (total + 1.0e-9) - 0.08) * 3.6, 0.0, 1.0)
+    let support1 = std.f32.clamp((r1 - 2.15 * f0) / 180.0, 0.0, 1.0)
+    let opening = (0.24 + start * 1.04) * fullness * support1 * crowd * broad * reliability * motion * std.f32.clamp((bass / (total + 1.0e-8) - 0.06) * 6.0, 0.0, 1.0)
+    let tilt = 2.2 * octaves
+    for i in 0..512 {
+        re[i] = 0.0
+        im[i] = 0.0
+    }
+    // まず包絡を移し、共鳴の間隔に応じて加える利得を別に記録する。
+    let sparse = std.f32.clamp((f0 - 75.0) / 115.0, 0.0, 1.0)
+    let high_f0 = std.f32.clamp((f0 - 230.0) / 120.0, 0.0, 1.0)
+    let upper_body = std.f32.clamp((centers[4] - 0.18) * 2.8, 0.0, 1.0)
+    let spacing = std.f32.clamp((f0 - 95.0) / 90.0, 0.0, 1.0)
+    let area = 0.0f32
+    let moved = 0.0f32
+    // 周期性の乱れに備え、共鳴の移動先と元の包絡の差を記録する。
+    let adjust: [f32; 90] = [0.0; 90]
+    let low_input = 0.0f32
+    let high_input = 0.0f32
+    let upper_power = 0.0f32
+    let natural_power = 0.0f32
+    let proposed_power = 0.0f32
+    let benefit: [f32; 90] = [0.0; 90]
+    let source_hi = 0.0f32
+    let output_hi = 0.0f32
+    let projected: [f32; 90] = [0.0; 90]
+    for i in 1..90 {
+        // 合成は解析の半分の点数なので、解析の偶数ビンを使う。
+        let bin = 2 * i
+        let h = bin.to_f32() * 46.875 / f0
+        let span = std.f32.clamp((h - 3.0) / 3.0, 0.0, 1.0) * std.f32.clamp((19.0 - h) / 6.0, 0.0, 1.0)
+        let second_offset = (bin.to_f32() * 46.875 / ratio - r2) / gap
+        let first_offset = (bin.to_f32() * 46.875 / ratio - r1) / gap
+        let second_weight = std.f32.clamp(1.0 - (second_offset - 0.07) * (second_offset - 0.07) * 12.0, 0.0, 1.0)
+        let first_weight = std.f32.clamp(1.0 - first_offset * first_offset * 38.0, 0.0, 1.0)
+        let space = opening * (0.48 * second_weight + 0.29 * first_weight)
+        let stretch = 1.0 + (ratio - 1.0) * (1.0 + space + (0.05 * sparse * span + 0.06 * sparse * std.f32.clamp((bin.to_f32() - 41.0) / 28.0, 0.0, 1.0)) * tracking)
+        let at = bin.to_f32() / stretch
+        let k = at.to_u64()
+        let shifted = env[k] + (at - k.to_f32()) * (env[k + 1] - env[k])
+        let hz = bin.to_f32() * 46.875
+        let lower = std.f32.clamp((hz - 0.9 * f0) / std.f32.max(f0, 130.0), 0.0, 1.0)
+        let upper = std.f32.clamp((8100.0 - hz) / 2100.0, 0.0, 1.0)
+        // 一つの倍音だけにパワーが集中する場合、移動前の山が強く残るのを防ぐ。
+        let portion = (density[bin] + density[bin + 1] + density[bin - 1]) / (total + 1.0e-8)
+        let protect = std.f32.clamp((hz - 350.0) / 250.0, 0.0, 1.0)
+        let share = std.f32.clamp((portion - 0.04) / 0.46, 0.0, 1.0)
+        let mask = 9.5 * tracking * octaves * protect * share * (0.4 + 0.6 * share)
+        // 平滑化と有限長の FIR で浅くなる包絡差を少し補い、谷での極端な増幅は制限。
+        let rise = std.f32.clamp((hz - 800.0) / 700.0, 0.0, 1.0)
+        let fall = std.f32.clamp((4200.0 - hz) / 1500.0, 0.0, 1.0)
+        let detail = 1.0 + (0.31 + 0.58 * onset) * tracking * rise * fall
+        let change = (1.0 + 0.2 * tracking) * (shifted - env[bin]) * detail
+        let limit = 1.65 + (0.80 + 0.70 * onset) * std.f32.clamp((4500.0 - hz) / 2000.0, 0.0, 1.0)
+        // 低次の強い倍音ではピーク抑制と傾斜補正が重なるため、後者を弱める。
+        let support = std.f32.clamp((hz - 400.0) / 250.0, 0.0, 1.0) * std.f32.clamp((1550.0 - hz) / 450.0, 0.0, 1.0)
+        let keep = 0.47 * support * std.f32.clamp((portion - 0.04) * 7.0, 0.0, 1.0)
+        let d = std.f32.clamp(change - tilt * (1.0 - keep) - mask, -2.25, limit)
+        let breath = (1.0 - voiced) * std.f32.clamp((hz - 2600.0) / 2600.0, 0.0, 1.0)
+        let coherent = (aligned[bin - 1] + aligned[bin] + aligned[bin + 1]) / (density[bin - 1] + density[bin] + density[bin + 1] + 1.0e-9)
+        let upper_resonance = std.f32.clamp((hz - r2 * ratio) / std.f32.max(500.0, r3 - r2), 0.0, 1.0)
+        let quality = 1.0 - 0.62 * motion * upper_resonance * (1.0 - coherent * voiced)
+        let extra = opening * octaves * (0.88 + 0.12 * upper_body) * (0.55 + 0.45 * spacing) * (second_weight * 8.6 + first_weight * 1.9 + 4.2 * std.f32.clamp((second_offset + 0.02) * 5.0, -0.08, 1.0) * (1.0 - upper_resonance))
+        let shape = d * (1.0 + 0.10 * motion * upper_resonance * coherent * (1.0 - high_f0) - 0.28 * (1.0 - quality))
+        let candidate = confidence * lower * upper * (1.0 - breath) * (shape - high_f0 * upper_resonance * motion * std.f32.clamp((hz - r3 + 400.0) / 870.0, 0.0, 1.0) * std.f32.max(0.0, shape - 0.5) * 0.7)
+        let boost = confidence * lower * upper * (1.0 - breath) * extra * (0.64 + 0.36 * coherent)
+        let overlap = std.f32.clamp((candidate + 0.35) * 0.70, 0.0, 1.0)
+        let smooth_boost = boost * (1.0 - 0.52 * overlap * v.speech)
+        benefit[i] = smooth_boost
+        // 高域のパワーはそのまま、中域と上の共鳴の比較では周波数の二乗を掛け、
+        // 音源の傾斜による低域の偏りを弱める。
+        let middle = std.f32.clamp((hz - r1 * ratio) / 360.0, 0.0, 1.0) * (1.0 - upper_resonance)
+        let weight = (density[bin - 1] * 0.5 + density[bin] + density[bin + 1] * 0.5) * hz * hz
+        let power_gain = std.f32.exp2(2.0 * candidate)
+        let energy = weight * power_gain
+        let fraction = std.f32.clamp((hz / ratio - r1) / (0.17 * gap), 0.0, 1.0) * std.f32.clamp(1.0 - 1.75 * upper_resonance, 0.0, 1.0)
+        let local = std.f32.clamp(change - tilt, -1.6, 1.6)
+        adjust[i] = fraction * local
+        let estimated = (density[bin - 1] * 0.5 + density[bin] + density[bin + 1] * 0.5) * power_gain
+        area += fraction * estimated
+        moved += fraction * estimated * std.f32.exp2(0.8 * local)
+        low_input += middle * weight
+        high_input += upper_resonance * weight * std.f32.clamp((r3 * ratio + 650.0 - hz) / 400.0, 0.0, 1.0)
+        upper_power += upper_resonance * energy * std.f32.clamp((r3 * ratio + 650.0 - hz) / 400.0, 0.0, 1.0)
+        natural_power += middle * energy
+        proposed_power += middle * energy * std.f32.exp2(2.0 * smooth_boost)
+        let p = (density[bin - 1] * 0.5 + density[bin] + density[bin + 1] * 0.5) * upper_resonance
+        source_hi += p
+        output_hi += p * power_gain
+        projected[i] = candidate
+    }
+    // 第3共鳴を覆わない範囲に中域の増分を抑える。高い声で生じる
+    // 笛のような突出を避けるため、上側の共鳴の予測電力も制限する。
+    let available = std.f32.clamp(((0.35 + 1.42 * start) * upper_power + (0.045 + 0.65 * start) * natural_power) / (std.f32.max(0.0, proposed_power - natural_power) + 1.0e-9), 0.0, 1.0)
+    // 抑制は上側の変換範囲内で追加した正の利得までに限定する。
+    // 低域の周期成分が乏しい雑音では、局所的な相関だけで母音と判定しない。
+    let weak = std.f32.clamp(1.0 - 10000.0 * bass / (total + 1.0e-9), 0.0, 1.0)
+    // 変換で隣り合う共鳴間の傾斜が増えすぎるときだけ、共鳴の間隔に基づく追加利得を減らす。
+    let ratio_low = (natural_power + available * (proposed_power - natural_power) + 1.0e-7) / (low_input + 1.0e-7)
+    let ratio_hi = (upper_power + 1.0e-7) / (high_input + 1.0e-7)
+    let tilt_error = std.f32.clamp(0.5 * std.f32.log2(ratio_low / ratio_hi) - 0.1, 0.0, 0.75)
+    let coupled = tilt_error * reliability * voiced * (1.0 - high_f0) * support1
+    let relative = body / (total + 1.0e-9)
+    let weak_body = std.f32.clamp((0.08 - relative) * 23.0, 0.0, 1.0)
+    let present = std.f32.clamp(relative * 600.0, 0.0, 1.0) * std.f32.clamp(bass / (total + 1.0e-9) * 2.0, 0.0, 1.0)
+    // 中域の総電力を大きく動かさず、包絡の傾きの変化を主に残す。
+    // 有限長フィルターで平滑化されるため、対数利得の一部で電力を見積もる。
+    let balance = 1.25 * std.f32.log2((moved + 1.0e-7) / (area + 1.0e-7))
+    let abrupt = std.f32.clamp((v.oral - relative - 0.07) * 8.0, 0.0, 1.0)
+    let voiced_ratio = relative * reliability
+    v.oral += (voiced_ratio - v.oral) * (if voiced_ratio > v.oral { 0.20 } else { 0.021 })
+    let amount = 1.9 * abrupt * weak_body * present * motion * (1.0 - high_f0) * (1.0 - v.unvoiced)
+    let surplus = std.f32.clamp(0.5 * std.f32.log2((output_hi + 1.0e-9) / (source_hi + 1.0e-9)) - 0.18, 0.0, 1.2)
+    for i in 1..90 {
+        let hz = i.to_f32() * 93.75
+        let upper_resonance = std.f32.clamp((hz - r2 * ratio) / std.f32.max(500.0, r3 - r2), 0.0, 1.0)
+        let upper = std.f32.clamp((8100.0 - hz) / 2100.0, 0.0, 1.0)
+        let breath = (1.0 - voiced) * std.f32.clamp((hz - 2600.0) / 2600.0, 0.0, 1.0)
+        let cut = upper_resonance * motion * surplus * (0.45 + 0.3 * start) * upper * (1.0 - breath)
+        let fraction = std.f32.clamp((hz / ratio - r1) / (0.17 * gap), 0.0, 1.0) * std.f32.clamp(1.0 - 1.75 * upper_resonance, 0.0, 1.0)
+        // 急減衰時は第1・第2共鳴の間で下向きの再配分をしない。
+        let at_second = std.f32.clamp((hz / ratio - r1) / (r2 - r1 + 1.0) * 3.0 - 1.6, 0.0, 1.0)
+        let proposal = amount * (adjust[i] - balance * fraction)
+        let forward = std.f32.clamp(proposal, -0.88 * (1.0 - at_second), 0.62 * at_second)
+        let target = (projected[i] + forward + benefit[i] * available * (1.0 - 1.25 * coupled) - std.f32.min(cut, std.f32.max(0.0, projected[i]))) * (1.0 - weak * motion)
+        // 目標の変化と残差の向きが一致するときのみ先回りする。
+        // 窓の更新ごとに上下するずれ、特に高域での細かい揺れには追従しない。
+        let delta = target - v.last[i]
+        v.last[i] = target
+        let error = target - v.gain[i]
+        let bright = std.f32.clamp((hz - 2000.0) / 2000.0, 0.0, 1.0)
+        let rate = 0.17 + 0.66 * (reliability * std.f32.clamp(error.abs() * 0.85, 0.0, 1.0) + 1.0 - reliability) - 0.09 * bright * reliability
+        let moving = motion * std.f32.clamp((error * delta - 0.038) * 3.25, 0.0, 1.0) * (1.0 - bright)
+        let speed = rate * (tracking + 0.52 * (follow - tracking))
+        let voiced_weight = std.f32.clamp(v.speech * 1.3, 0.0, 1.0)
+        let direct = (speed + (0.91 - speed) * moving) * error + 0.42 * moving * std.f32.clamp(delta, -0.7, 0.7)
+        let filtered = std.f32.clamp((0.22 + 0.27 * speed) * error, -0.45, 0.45)
+        v.gain[i] += 0.58 * (direct + voiced_weight * (filtered - direct))
+        re[i] = v.gain[i]
+        re[512 - i] = re[i]
+    }
+    // 実ケプストラムの正側だけを倍にして最小位相を求め、利用できる先読みで
+    // 位相回転を減らす。位相は log2 を自然対数に直した上で 46% にする。
+    fft(mut re[0..512], mut im[0..512], v.cosine, true)
+    for i in 0..512 {
+        re[i] *= if i == 0 || i == 256 { 1.0 / 512.0 } else if i < 256 { 1.0 / 256.0 } else { 0.0 }
+        im[i] = 0.0
+    }
+    fft(mut re[0..512], mut im[0..512], v.cosine, false)
+    // 実数のインパルス応答では負の周波数側は共役になる。
+    for i in 0..257 {
+        let s = std.f32.exp2(re[i])
+        let angle = im[i] * 0.318848 // 0.46 * ln(2)
+        re[i] = s * std.f32.cos(angle)
+        im[i] = s * std.f32.sin(angle)
+        if i > 0 && i < 256 {
+            re[512 - i] = re[i]
+            im[512 - i] = -im[i]
+        }
+    }
+    fft(mut re[0..512], mut im[0..512], v.cosine, true)
+    // 直接波は別に残す。差分 FIR の両端をなだらかに切り、次の更新まで係数を補間。
+    re[0] -= 512.0
+    for i in 0..TRACT_TAPS {
+        let taper = std.f32.min(1.0, (TRACT_TAPS - i).to_f32() / 70.0) * std.f32.min(1.0, i.to_f32() / (0.4 * v.lag.to_f32()))
+        v.delta[i] = (re[(i + 512 - v.lag) & 511] * (taper / 512.0) - v.taps[i]) / TRACT_HOP.to_f32()
+    }
+}
+
+// 一階差分の 0.75 ms と 30 ms の平均パワー比で、発声の立ち上がりを捉える。
+// 二階差分も強い突発音では、直前の母音用のフィルターで破裂音を増幅しないよう
+// 約 2 ms の時定数で差分 FIR の寄与を戻す。
+priv fn VocalTract.detect_onset(mut v: VocalTract, ahead: f32) {
+    let hp = ahead - v.previous
+    v.previous = ahead
+    v.fast += (hp * hp - v.fast) / 36.0
+    v.slow += (hp * hp - v.slow) / 1440.0
+    let contrast = v.fast / (v.slow + 1.0e-9)
+    let burst = std.f32.clamp((contrast - 6.0) / 12.0, 0.0, 1.0)
+    let diff = hp - v.step
+    v.step = hp
+    v.high += (diff * diff - v.high) / 36.0
+    let noise = std.f32.clamp(v.high / (v.fast + 1.0e-9) - 0.35, 0.0, 1.0)
+    v.instant += (hp * hp - v.instant) / 16.0
+    let recent = v.instant / (v.slow + 1.0e-9)
+    // 突発音の直後に入力が急減しても、直前の強い共鳴で弱い息を増幅しない。
+    let release = std.f32.clamp((0.58 - recent) * 3.5, 0.0, 1.0) * std.f32.clamp(8.0 * v.attack - 0.3, 0.0, 1.0)
+    let impulse = std.f32.max(release, noise * std.f32.clamp((contrast - 1.5) / 4.0, 0.0, 1.0))
+    v.guard += (impulse - v.guard) / (if impulse > v.guard { 12.0 } else { 96.0 })
+    v.attack += (burst - v.attack) / (if burst > v.attack { 10.0 } else { 520.0 })
+}
+
+pub fn VocalTract.mix(mut v: VocalTract, x: f32, ahead: f32, model: f32, ratio: f32, pitch: f32, rate: f64, ana: Analysis) -> f32 {
+    v.detect_onset(ahead)
+    v.history[v.pos] = ahead
+    v.pos = (v.pos + 1) & 1023
+    let target = if pitch == 1.0 && ratio > 1.0 { std.f32.clamp((1.2 - ratio) / 0.08, 0.0, 1.0) } else { 0.0 }
+    if target == 0.0 && v.amount == 0.0 { return model }
+    v.amount += std.f32.clamp(target - v.amount, -0.005, 0.005)
+    if v.amount == 0.0 {
+        // 次に有効にした瞬間に、前の発話で得た包絡やレベルを持ち込まない。
+        v.tick = 0
+        v.last = [0.0; 90]
+        v.oral = 0.0
+        v.air_power = 0.0
+        v.unvoiced = 0.0
+        v.speech = 0.0
+        v.friction = 0.0
+        v.near = 0.0
+        v.far = 0.0
+        v.crest = 0.0
+        v.hiss = 0.0
+        v.reference = 0.0
+        v.start_weight = 0.0
+        v.pause = 0.0
+        v.brightness = 0.0
+        v.shaped_air = 0.0
+        v.texture = 0.0
+        v.isolated = 0.0
+        v.edge = 0.0
+        v.burst_tail = 0.0
+        v.release = 0.0
+        v.prev_re = [0.0; 192]
+        v.prev_im = [0.0; 192]
+        v.gain = [0.0; 90]
+        v.taps = [0.0; 256]
+        v.input = 0.0
+        v.output = 0.0
+        return model
+    }
+    if v.tick == 0 {
+        let hz = 48000.0 * rate.to_f32() / ana.period
+        let f0 = std.f32.clamp(hz, 65.0, 700.0)
+        // 高すぎて共鳴の山ごとに十分な倍音が得られない場合は変換を弱める。
+        let voiced = if ana.voiced { std.f32.clamp((ana.periodicity - 0.28) / 0.20, 0.0, 1.0) } else { 0.0 }
+        let reliability = std.f32.clamp((700.0 - hz) / 350.0, 0.0, 1.0) * voiced
+        // 周期が安定した母音では、解析窓と声門の位相差による細かい揺れを追わない。
+        let tracking = std.f32.clamp(0.18 + 15.0 * (1.0 - ana.periodicity), 0.18, 1.0)
+        v.update(std.f32.clamp(ratio, 1.0, 1.2), f0, tracking, reliability, voiced)
+    }
+    v.tick = (v.tick + 1) % TRACT_HOP
+    // 独立な積和を並べ、256 回の浮動小数点加算の依存を分割する。
+    let sum: [f32; 4] = [0.0; 4]
+    for k in 0..TRACT_TAPS / 4 {
+        for lane in 0..4 {
+            let i = 4 * k + lane
+            v.taps[i] += v.delta[i]
+            sum[lane] += v.history[(v.pos + 1023 - i) & 1023] * v.taps[i]
+        }
+    }
+    // 破裂音に直前の母音用のフィルターをかけない。有声に移るときは
+    // 判定の切り替わりをそのまま出力に反映せず徐々に戻す。
+    let active = if ana.voiced { std.f32.clamp((ana.periodicity - 0.53) * 3.8, 0.0, 1.0) } else { 0.0 }
+    v.speech += (active - v.speech) / 82.0
+    let strong = std.f32.clamp((v.fast / (v.slow + 1.0e-9) - 9.0) * 0.14, 0.0, 1.0)
+    let impact = strong * (1.0 - v.speech)
+    v.burst_tail += (impact - v.burst_tail) / (if impact > v.burst_tail { 18.0 } else { 670.0 })
+    let unvoiced_burst = v.burst_tail * (1.0 - v.speech)
+    // 周期判定より早く始まる摩擦音を短時間の一次・二次差分から検出し、
+    // 直前の母音用の補正を弱める。約 0.3 ms で保護し、約 1.9 ms で解除する。
+    v.air_power += (ahead * ahead - v.air_power) / 24.0
+    let slope_now = v.instant / (v.air_power + 1.0e-9)
+    let rough = std.f32.clamp((v.high / (v.fast + 1.0e-9) - 0.24) * 4.0, 0.0, 1.0)
+    let stray = rough * std.f32.clamp((slope_now - 0.18) * 5.0, 0.0, 1.0)
+    v.unvoiced += (stray - v.unvoiced) / (if stray > v.unvoiced { 14.0 } else { 90.0 })
+    let bypass = std.f32.max(v.unvoiced, std.f32.max(v.guard, unvoiced_burst))
+    let y = x + ((sum[0] + sum[1]) + (sum[2] + sum[3])) * (1.0 - 0.97 * bypass)
+    // 約 15 ms で音量を追い、利得の動きは ±3 dB に抑える。
+    v.input += (x * x - v.input) / 720.0
+    v.output += (y * y - v.output) / 720.0
+    let level = std.f32.clamp(std.f32.sqrt((v.input + 1.0e-9) / (v.output + 1.0e-9)), 0.71, 1.41)
+    let depth = std.f32.clamp((ratio - 1.0) * 12.0, 0.0, 1.0)
+    let soften = (0.16 + 0.12 * v.burst_tail * (1.0 - v.speech)) * v.attack * depth
+    // 2 ms と約 71 ms の強度を比較し、一定の背景音には減衰を残さない。
+    v.near += (ahead * ahead - v.near) / 96.0
+    v.far += (ahead * ahead - v.far) / 3400.0
+    let fresh = std.f32.clamp((v.near / (v.far + 1.0e-9) - 2.6) * 0.22, 0.0, 1.0)
+    let air = std.f32.clamp((v.high / (v.fast + 1.0e-9) - 0.12) * 2.0, 0.0, 1.0)
+    // 一階差分のパワーが谷から急に立ち上がるとき、無声の摩擦を短く弱める。
+    v.crest += (v.fast - v.crest) / (if v.fast < v.crest { 240.0 } else { 1850.0 })
+    let restart = std.f32.clamp((v.fast / (v.crest + 1.0e-9) - 2.0) / 5.0, 0.0, 1.0)
+    let transient = restart * (1.0 - v.speech)
+    v.hiss += (transient - v.hiss) / (if transient > v.hiss { 44.0 } else { 315.0 })
+    // 直前の発話と比べて、休止後の低音が強く立ち上がる瞬間を検出する。
+    v.reference += (v.near - v.reference) / 36000.0
+    let relative = v.near / (v.reference + 1.0e-9)
+    let audible = std.f32.clamp((relative - 0.035) * 4.5, 0.0, 1.0)
+    let foundation = std.f32.clamp((0.031 - v.fast / (v.near + 1.0e-9)) * 55.0, 0.0, 1.0)
+    let rise = std.f32.clamp((v.near / (v.far + 1.0e-9) - 2.15) * 0.55, 0.0, 1.0)
+    let quiet = std.f32.clamp((0.055 - relative) * 27.0, 0.0, 1.0)
+    v.pause += (quiet - v.pause) / (if quiet > v.pause { 1300.0 } else { 2700.0 })
+    let separated = std.f32.clamp((v.pause - 0.08) * 2.8, 0.0, 1.0)
+    let round = foundation * rise * audible * separated
+    v.start_weight += (round - v.start_weight) / (if round > v.start_weight { 115.0 } else { 280.0 })
+    let body = std.f32.max(0.365 * v.start_weight, fresh * (0.095 + 0.265 * v.speech))
+    let bright = v.hiss * (0.095 + 0.024 * air)
+    let broadband = std.f32.clamp((v.fast / (v.near + 1.0e-9) - 0.45) * 1.9, 0.0, 1.0)
+    let sudden = (1.0 - broadband) * v.hiss * audible * std.f32.clamp((v.fast / (v.near + 1.0e-9) - 0.05) * 9.0, 0.0, 1.0)
+    let amount = (1.0 - v.isolated) * std.f32.max(body, std.f32.max(bright, sudden * 0.25 * separated))
+    v.edge += (amount - v.edge) / (if amount > v.edge { 68.0 } else { 220.0 })
+    // 既存の先読みで 23 タップの対称 FIR を適用し、遅延を増やさず摩擦帯域を得る。
+    let taps: [f32; 12] = [0.191348392, 0.166878696, 0.030857176, -0.085853889, -0.119638354, -0.080605903, -0.024277274, 0.006453954, 0.008780045, 0.002198117, -0.000429432, -0.000037331]
+    let center = v.pos + 1023 - v.lag
+    let band = taps[0] * x
+    for k in 1..12 {
+        band += taps[k] * (v.history[(center + k) & 1023] + v.history[(center - k) & 1023])
+    }
+    // 発話全体の強度と現在の音量の両方に対して高域が強い部分を検出する。
+    let slope = v.fast / (v.near + 1.0e-10)
+    let density = std.f32.clamp((slope - 0.036) * 8.0, 0.0, 1.0)
+    let relative_high = v.fast / (v.reference + 0.000006)
+    let power = std.f32.clamp((relative_high - 0.03) * 5.0, 0.0, 1.0)
+    // 閉鎖後の破裂は局所的に強くても、持続する摩擦音より弱いことがある。
+    let pop = std.f32.clamp(v.burst_tail * 2.0, 0.0, 1.0) * std.f32.clamp((relative_high - 0.009) * 29.0, 0.0, 1.0)
+    let shaped = std.f32.clamp((0.93 - slope) * 2.4, 0.0, 1.0) * std.f32.clamp((1.65 - v.high / (v.fast + 1.0e-10)) * 1.9, 0.0, 1.0)
+    let intensity = density * shaped * (1.0 - v.speech) * (1.0 - v.isolated) * std.f32.max(0.104 * power, 0.285 * pop)
+    v.friction += (intensity - v.friction) / (if intensity > v.friction { 41.0 } else { 126.0 })
+    let balanced = (1.0 - v.edge * depth) * (y - depth * band * v.friction) * (1.0 + 0.65 * (level - 1.0)) * (1.0 - soften)
+    // 小さい非周期音の波形を原音に戻す。入力レベル自体は絞らない。
+    let evidence = std.f32.max(std.f32.clamp(v.speech * 4.0, 0.0, 1.0), std.f32.clamp((v.far - 0.0000005) * 400000.0, 0.0, 1.0))
+    let treated = x + evidence * (balanced - x)
+    treated + (1.0 - v.amount) * (model - treated)
+}
+
+test "急減衰の追加利得は下側を持ち上げず上側を削らない" {
+    // 同じ低域優勢の窓に、直前の中域比だけ異なる履歴を与える。
+    // 半整数次の弱い成分は、1周期で波形が揃わない遷移の代用。
+    let ratio = 1.1f32
+    for n in 0..6 {
+        let f0 = 100.0f32 + n.to_f32() * 20.0
+        let a = VocalTract.new(48000.0, 88)
+        let b = VocalTract.new(48000.0, 88)
+        b.oral = 0.3
+        for i in 0..1024 {
+            let t = std.f32.TAU * i.to_f32() / 48000.0
+            let x = 0.1 * std.f32.sin(f0 * t) + 0.01 * std.f32.sin(6.5 * f0 * t) + 0.01 * std.f32.sin(14.5 * f0 * t)
+            a.history[i] = x
+            b.history[i] = x
+        }
+        a.update(ratio, f0, 1.0, 1.0, 1.0)
+        b.update(ratio, f0, 1.0, 1.0, 1.0)
+        // last は時間平滑化前の目標。2条件の差は急減衰時の追加分だけ。
+        // 第1重心340〜1050、第2重心1050〜2350 Hz のどの組でも
+        // 正の追加が始まるのは719 Hz以降、負の追加は2178 Hzまで。
+        let up = 0.0f32
+        let down = 0.0f32
+        for i in 1..90 {
+            let d = b.last[i] - a.last[i]
+            let hz = i.to_f32() * 93.75 / ratio
+            if hz < 700.0 { assert d <= 0.00001 }
+            if hz > 2200.0 { assert d >= -0.00001 }
+            up = std.f32.max(up, d)
+            down = std.f32.min(down, d)
+        }
+        // 補正を無効化しただけで通らないこと。
+        assert up > 0.001 && down < -0.001
+    }
+}
+
+pub fn VocalTract.confidence(v: VocalTract, a: Analysis) -> f32 {
+    let lock = if a.voiced { std.f32.clamp((a.periodicity-0.19)/0.23,0.0,1.0) } else { 0.0 }
+    std.f32.max(v.shaped_air, v.texture*lock*(1.0-v.unvoiced)*(1.0-v.guard))
+}

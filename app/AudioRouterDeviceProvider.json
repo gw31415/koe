@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "dev.amas.koe",
+  "name": "Koe",
+  "driver": "dev.amas.koe.driver",
+  "transport": "fixed",
+  "standalone": {"load":"load","save":"save"},
+  "panel": "AudioDeviceOptions",
+  "kinds": [
+    {
+      "id": "voice",
+      "title": "Koe",
+      "uid": "Koe_UID",
+      "inputs": 1,
+      "outputs": 1,
+      "rate": 48000
+    }
+  ]
+}

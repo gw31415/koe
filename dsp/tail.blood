@@ -40,6 +40,7 @@ priv fn Tail.begin(mut t: Tail) {
     t.gain = 0.65 * std.f32.min(1.0, scale)
 }
 
+@inline(always)
 pub fn Tail.mix(mut t: Tail, sample: f32, weight: f32, raised: bool) -> f32 {
     let result = sample
     if weight >= TAIL_THRESHOLD {

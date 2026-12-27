@@ -11,8 +11,10 @@ cp app/Info.plist "$app/Contents/"
 lib="$app/Contents/Frameworks/AudioMonitor.dylib"
 cp monitor/build/AudioMonitor.dylib "$lib"
 codesign --force --sign "Developer ID Application" --identifier dev.amas.koe.AudioMonitor --options runtime --timestamp "$lib"
+app/sign-ui.sh "$app"
 digest=$(shasum -a 256 "$lib" | awk '{print $1}')
 plutil -insert AudioMonitorProvider.LibrarySHA256 -string "$digest" "$app/Contents/Info.plist"
+app/sign-node.sh "$app"
 xcrun swift app/icon/make.swift
 iconutil -c icns app/build/Koe.iconset -o "$app/Contents/Resources/Koe.icns"
 cp cli/build/koe "$app/Contents/Helpers/"

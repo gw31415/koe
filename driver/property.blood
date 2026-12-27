@@ -2,7 +2,7 @@ namespace koe_driver;
 
 const SEL_CUSTOM: u32 = 0x63757374 // cust
 pub const SEL_MONITOR: u32 = 0x646D6F6E // dmon
-pub const SEL_MIX: u32 = 0x6B6D6978 // kmix
+pub const SEL_MIX: u32 = 0x61633031 // ac01
 const TYPE_PLIST: u32 = 0x706C7374 // plst
 const SEL_BASE_CLASS: u32 = 0x62636C73u32
 const SEL_CLASS: u32 = 0x636C6173u32

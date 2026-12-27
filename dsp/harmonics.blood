@@ -35,7 +35,7 @@ priv fn Bin.step(mut b: Bin, x: f64, cosine: f64) {
     b.last = next
 }
 
-pub fn Harmonics.fit(x: [f32], end: u64, period: f64, rate: f64) -> Harmonics {
+pub fn Harmonics.fit(x: [f32], end: u64, period: f64, rate: f64, formant: f64, pitch: f64) -> Harmonics {
     let n = (period + 0.5).to_u64()
     if n < 7 || end + 1 < n { return Harmonics.zero() }
     // 解析は整数長の直交基底、合成は推定した小数周期を使う。
@@ -47,16 +47,28 @@ pub fn Harmonics.fit(x: [f32], end: u64, period: f64, rate: f64) -> Harmonics {
     let h1 = Bin { last: 0.0, prior: 0.0 }
     let h2 = h1
     let h3 = h1
+    let power = 0.0f64
     for i in end + 1 - n..end + 1 {
         let z = x[i & MASK].to_f64()
+        power += z * z
         h1.step(z, c)
         h2.step(z, c2)
         h3.step(z, c3)
     }
     let hz = 48000.0 * rate / period
-    let g1 = 2.0 * protection(hz) / n.to_f64()
-    let g2 = 2.0 * protection(2.0 * hz) / n.to_f64()
-    let g3 = 2.0 * protection(3.0 * hz) / n.to_f64()
+    // 基音だけに近い波形はそのまま保護し、倍音の豊富な母音は低い共鳴も移す。
+    let rise = std.f64.min(formant - 1.0, formant - pitch)
+    let extent = std.f64.clamp(rise / 0.08, 0.0, 1.0) * std.f64.clamp((1.2 - formant) / 0.1, 0.0, 1.0)
+    let offset = 220.0 * extent
+    let fundamental = h1.last * h1.last + h1.prior * h1.prior - 2.0 * c * h1.last * h1.prior
+    let energy = 0.5 * n.to_f64() * power
+    let share = (energy - fundamental) / (energy + 1.0e-10)
+    let weight = std.f64.clamp((hz - 145.0) / 95.0, 0.0, 1.0)
+    let shift = if pitch == 1.0 { extent } else { 0.0 }
+    let mobility = shift * std.f64.clamp((share - 0.025) / 0.065, 0.0, 1.0) * (0.32 + 0.68 * weight)
+    let g1 = (2.0 - 2.0 * mobility) * protection(hz) / n.to_f64()
+    let g2 = (2.0 - 1.85 * mobility) * protection(2.0 * hz - offset) / n.to_f64()
+    let g3 = (2.0 - 1.85 * mobility) * protection(3.0 * hz - offset) / n.to_f64()
     Harmonics {
         end: end.to_f64(), omega: std.f64.TAU / period,
         c1: ((h1.last - c * h1.prior) * g1).to_f32(),

@@ -134,7 +134,7 @@ pub fn set_data(state: u64, pid: i32, object: u32, address: u64, size: u32, data
     }
     if sel == SEL_MIX {
         if size != r.size { return ERR_BAD_SIZE }
-        let changed = Cf.set_mix(state + AT_CONTROL, rd64(data))
+        let changed = Cf.set_mix(state + AT_CONTROL, pid, rd64(data))
         if changed < 0 { return ERR_ILLEGAL }
         if changed > 0 { notify(state, object, sel) }
         return OK
