@@ -92,7 +92,7 @@ pub fn VocalTract.new(rate: f64, delay: u64) -> VocalTract {
 }
 
 /// 1024 点の解析と 512 点のフィルター設計に兼用。逆変換の正規化は呼び出し側。
-priv fn fft(mut re: [f32], mut im: [f32], cosine: [f32], inverse: bool) {
+pub fn fft(mut re: [f32], mut im: [f32], cosine: [f32], inverse: bool) {
     let n = re.len()
     let j: u64 = 0
     for i in 1..n {

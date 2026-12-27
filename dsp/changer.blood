@@ -49,6 +49,7 @@ pub struct Grain {
 /// 固定長の配列だけで作る。C のコールバックの clientData としてそのまま `mut` で受け取れるようにするため。
 @repr(C)
 pub struct Changer {
+    pub air: Air
     pub air_level: f32
     pub align_energy: f32
     pub align_product: f32
@@ -108,6 +109,7 @@ pub fn Changer.new(sample_rate: u32) -> Changer requires sample_rate >= 8000 && 
     let delay = scaled(DELAY, rate)
     let pre = scaled(PRE, rate)
     Changer {
+        air: Air.new(),
         air_level: 0.0, align_energy: 0.0, align_product: 0.0, air_mix: 0.0, share: 0.0, velocity: 1.0, seam: 0.0, fade: 1.0, startfade: 0.0, center: 0.0, lastcenter: 0.0,
         rate,
         delay,
@@ -263,7 +265,14 @@ priv fn Changer.render(mut c: Changer, pos: f64) -> f32 {
     let loss = 2.0*c.share*(1.0-c.share)*(1.0-coherence)
     let gain = 1.0 + c.air_level * (1.0 / std.f32.sqrt(1.0 - loss) - 1.0)
     // 混合前に両経路ともリミット済み。大音量では追加利得だけを抑える。
-    mixed * (1.0 + (gain - 1.0) * std.f32.clamp((1.0 - mixed.abs()) * 2.0, 0.0, 1.0))
+    let result = mixed * (1.0 + (gain - 1.0) * std.f32.clamp((1.0 - mixed.abs()) * 2.0, 0.0, 1.0))
+    let quality = c.ana.periodicity
+    let hz = 48000.0*c.rate.to_f32()*std.f32.max(1.0,c.pitch)/std.f32.max(1.0,c.ana.period)
+    let voice = if c.ana.voiced {
+        std.f32.clamp((quality-0.45)/0.3,0.0,1.0)*std.f32.clamp((320.0-hz)/100.0,0.0,1.0)
+    } else { 0.0 }
+    let enabled = c.pitch != 1.0 || c.formant != 1.0
+    c.air.sample(dry, result, voice, enabled)
 }
 
 priv fn Changer.warp(mut c: Changer, pos: f64, t: u64) -> f32 {

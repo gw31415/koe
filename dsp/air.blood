@@ -1,0 +1,126 @@
+namespace dsp
+
+/// Koe Air D. 48 kHz, 4 ms hop. Only the analysis uses a window.
+/// A minimum-phase FIR applies the spectral gain without buffering the output.
+@repr(C)
+pub struct Air {
+    priv dry: [f32; 1024]
+    priv wet: [f32; 1024]
+    priv window: [f32; 1024]
+    priv cosine: [f32; 1024]
+    priv taps: [f32; 96]
+    priv step: [f32; 96]
+    priv pos: u64
+    priv tick: u64
+    priv strength: f32
+}
+
+pub fn Air.new() -> Air {
+    let window: [f32; 1024] = [0.0; 1024]
+    let cosine: [f32; 1024] = [0.0; 1024]
+    for i in 0..1024 {
+        window[i] = std.f64.sin(std.f64.PI * i.to_f64() / 1023.0).to_f32()
+        cosine[i] = std.f64.cos(std.f64.TAU * i.to_f64() / 1024.0).to_f32()
+    }
+    Air { dry: [0.0; 1024], wet: [0.0; 1024], window, cosine,
+        taps: [0.0; 96], step: [0.0; 96], pos: 0, tick: 0, strength: 0.0 }
+}
+
+priv fn unit(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+
+/// Bins 86..202 inclusive. Median resists narrow harmonic peaks.
+priv fn Air.band(a: Air, samples: [f32], mut mag: [f32]) -> (f32, f32) {
+    let re: [f32; 1024] = [0.0; 1024]
+    let im: [f32; 1024] = [0.0; 1024]
+    for i in 0..1024 { re[i] = samples[(a.pos+i)&1023] * a.window[i] }
+    fft(mut re, mut im, a.cosine, false)
+    let sorted: [f32; 117] = [0.0; 117]
+    let power = 0.0f32
+    for i in 0..117 {
+        let k = i+86
+        let p = re[k]*re[k]+im[k]*im[k]
+        power += p
+        let m = std.f32.sqrt(p)
+        mag[i] = m
+        let j = i
+        while j > 0 && sorted[j-1] > m {
+            sorted[j] = sorted[j-1]
+            j -= 1
+        }
+        sorted[j] = m
+    }
+    (sorted[58], std.f32.sqrt(power)/512.0)
+}
+
+priv fn Air.update(mut a: Air, voice: f32) {
+    let target: [f32; 96] = [0.0; 96]
+    if voice > 0.0 {
+        let mag: [f32; 117] = [0.0; 117]
+        let (src, level) = a.band(a.dry, mut mag)
+        let (dst, wet_level) = a.band(a.wet, mut mag)
+        let ratio = src/(dst+1.0e-9)
+        let loss = unit((ratio-1.0)/0.42)
+        let gate = voice*unit((level-0.0001)/0.0006)*unit((0.028-std.f32.max(level,wet_level))/0.016)
+        let desired = gate*(1.35+0.65*loss)*unit((ratio-0.4)/0.45)
+        a.strength = std.f32.min(desired, 0.45*a.strength+0.55*desired)
+        if a.strength > 0.0 {
+            let re: [f32; 1024] = [0.0; 1024]
+            let im: [f32; 1024] = [0.0; 1024]
+            for i in 0..117 {
+                let k = i+86
+                let hz = k.to_f32()*46.875
+                let edge = unit((hz-4000.0)/1000.0)*unit((9500.0-hz)/1500.0)
+                let mask = unit(4.0-mag[i]/(dst+1.0e-9))
+                re[k] = std.f32.log2(1.0+0.6*a.strength*edge*mask)
+                re[1024-k] = re[k]
+            }
+            fft(mut re, mut im, a.cosine, true)
+            // Real cepstrum -> causal impulse response. Double positive quefrencies.
+            target[0] = std.f32.exp2(re[0]/1024.0)
+            for n in 1..96 {
+                let sum = 0.0f32
+                for k in 1..=n { sum += k.to_f32()*re[k]*target[n-k] }
+                target[n] = sum*(0.69314718/512.0)/n.to_f32()
+            }
+            target[0] -= 1.0
+            for n in 48..96 { target[n] *= (96-n).to_f32()/48.0 }
+        }
+    } else { a.strength = 0.0 }
+    for i in 0..96 { a.step[i] = (target[i]-a.taps[i])/192.0 }
+}
+
+pub fn Air.sample(mut a: Air, dry: f32, wet: f32, voice: f32, enabled: bool) -> f32 {
+    a.dry[a.pos] = dry
+    a.wet[a.pos] = wet
+    let extra = 0.0f32
+    for k in 0..96 {
+        a.taps[k] += a.step[k]
+        extra += a.taps[k]*a.wet[(a.pos+1024-k)&1023]
+    }
+    a.pos = (a.pos+1)&1023
+    a.tick += 1
+    if a.tick == 192 {
+        a.tick = 0
+        a.update(if enabled { voice } else { 0.0 })
+    }
+    if enabled { std.f32.clamp(wet+extra,-1.0,1.0) } else { wet }
+}
+
+test "Air D boosts diffuse energy only in voiced speech and bypasses neutral settings" {
+    let air = Air.new()
+    let seed: u64 = 31
+    let input = 0.0f32
+    let output = 0.0f32
+    for i in 0..12000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let x = (seed.to_f32()/2147483648.0-0.5)*0.02
+        let voice: f32 = if i < 8000 { 1.0 } else { 0.0 }
+        let y = air.sample(x,x,voice,i != 6000)
+        if i == 6000 || i >= 9000 { assert (x-y).abs() < 0.000001 }
+        if i >= 3000 && i < 8000 {
+            input += x*x
+            output += y*y
+        }
+    }
+    assert output > 1.2*input && output < 1.8*input
+}

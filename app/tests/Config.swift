@@ -13,10 +13,10 @@ struct ConfigTests {
         try FileManager.default.createDirectory(at: contents.appending(path: "MacOS"), withIntermediateDirectories: true)
         precondition(!Engine.hasCurrentDriver(at: driver.path))
         try FileManager.default.createSymbolicLink(at: contents.appending(path: "MacOS/Koe"), withDestinationURL: URL(fileURLWithPath: "/usr/bin/true"))
-        for version in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"] {
+        for version in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"] {
             let plist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleVersion": version], format: .xml, options: 0)
             try plist.write(to: contents.appending(path: "Info.plist"))
-            precondition(Engine.hasCurrentDriver(at: driver.path) == (version == "12"))
+            precondition(Engine.hasCurrentDriver(at: driver.path) == (version == "13"))
         }
         let engine = Engine()
         precondition(engine.file!.path == root.appending(path: "custom/koe/config.toml").path)
