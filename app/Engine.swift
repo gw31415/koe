@@ -229,7 +229,7 @@ final class Engine {
               let data = try? Data(contentsOf: contents.appending(path: "Info.plist")),
               let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               let version = info["CFBundleVersion"] as? String else { return false }
-        return (Int(version) ?? 0) >= 13
+        return (Int(version) ?? 0) >= 14
     }
 
     func start() {

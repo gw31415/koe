@@ -1,0 +1,186 @@
+namespace dsp
+
+/// 48 kHz モノラル。原音だけで周期を検出し、粒は部分残差だけを読む。
+@repr(C)
+pub struct Lpc {
+    pub core: Changer
+    priv raw: [f32; 16384]
+    priv fast: [f64; 17]
+    priv mid: [f64; 17]
+    priv slow: [f64; 17]
+    priv ac: [f64; 17]
+    priv coeff: [f64; 16]
+    priv delayed: [[f64; 16]; 128]
+    priv state: [f64; 16]
+    pub adaptive: bool
+    pub alpha: f64
+    priv tracking: f64
+    priv demand: f64
+    priv warp_goal: f64
+    priv radius: f64
+    priv warp: f64
+}
+
+pub fn Lpc.new(pitch: f32, formant: f32, radius: f64) -> Lpc {
+    let core = Changer.new(48000)
+    core.set(pitch,formant)
+    let f = core.formant.to_f64()
+    // 残差にも残る共鳴は粒の速度、予測可能な共鳴は合成フィルタで移動。
+    Lpc { core, raw: [0.0; 16384], fast: [0.0; 17], mid: [0.0; 17], slow: [0.0; 17], ac: [0.0; 17], coeff: [0.0; 16],
+        delayed: [[0.0; 16]; 128], state: [0.0; 16],
+        adaptive: false, alpha: 1.0, tracking: 0.0, demand: 1.0, warp_goal: (f-1.0)/(f+1.0),
+        radius: std.f64.clamp(radius,0.5,0.995), warp: (f-1.0)/(f+1.0) }
+}
+
+pub fn Lpc.unified(pitch: f32, formant: f32) -> Lpc {
+    let l = Lpc.new(pitch,formant,0.97)
+    l.adaptive = true
+    l.alpha = 0.0
+    l.set(pitch,formant)
+    l
+}
+
+pub fn Lpc.set(mut l: Lpc, pitch: f32, formant: f32) {
+    l.core.set(pitch,formant)
+    let f = l.core.formant.to_f64()
+    let p = l.core.pitch.to_f64()
+    l.warp_goal = (f-1.0)/(f+1.0)
+    if l.core.pushed == 0 { l.warp = l.warp_goal }
+    // 対数倍率の差。等倍ピッチと同倍率変換では逆フィルタが不要。
+    let movement = std.f64.log2(p).abs()*12.0
+    let mismatch = std.f64.log2(p/f).abs()*12.0
+    l.demand = std.f64.min(1.0,movement/0.5)*std.f64.min(1.0,mismatch/1.5)
+}
+
+/// 16 標本ごとの推定。誤差分散の代理として周期の相関、予測利得、
+/// 周期変化と設定の差を使う。係数の急変で残差と合成の利得がずれないよう制限。
+priv fn Lpc.adapt(mut l: Lpc, error: f64) {
+    let p = l.core.ana.period.to_f64()
+    let quality = std.f64.clamp((l.core.ana.periodicity.to_f64()-0.5)*2.2,0.0,1.0)
+    if l.tracking == 0.0 { l.tracking = p }
+    let drift = std.f64.min(1.0,(p-l.tracking).abs()/std.f64.max(1.0,p)*6.0)
+    l.tracking += (p-l.tracking)*0.06
+    let predicted = std.f64.clamp(1.0-error/(l.ac[0]+1.0e-14),0.0,1.0)
+    let risk = l.demand*l.demand*predicted*quality
+    let uncertainty = 0.003+0.015*(1.0-l.demand)+0.32*(1.0-quality)+0.07*drift+0.15*(1.0-predicted)
+    let target = if l.core.ana.voiced { risk/(risk+uncertainty) } else { 0.0 }
+    l.alpha += std.f64.clamp((target-l.alpha)*0.08,-0.016,0.016)
+    if target == 0.0 && l.alpha < 0.00001 { l.alpha = 0.0 }
+}
+
+pub fn Lpc.push(mut l: Lpc, x: [f32]) {
+    for i in 0..x.len() {
+        l.raw[l.core.pushed & MASK] = if x[i].is_finite() { std.f32.clamp(x[i],-8.0,8.0) } else { 0.0 }
+        l.core.pushed += 1
+    }
+}
+
+/// Levinson-Durbin。指数窓で重み付けした信号の自己相関なので、
+/// lag k の累積積和に sqrt(忘却係数)^k を含める。
+priv fn Lpc.solve(mut l: Lpc) {
+    let power = l.ac[0]*1.0001+1.0e-13
+    let a: [f64; 16] = [0.0; 16]
+    for m in 0..16 {
+        let r = l.ac[m+1]
+        for j in 0..m { r += a[j]*l.ac[m-j] }
+        let k = std.f64.clamp(-r/power,-0.999,0.999)
+        let prev = a
+        for j in 0..m { a[j] = prev[j]+k*prev[m-1-j] }
+        a[m] = k
+        power = std.f64.max(1.0e-16,power*(1.0-k*k))
+    }
+    if l.adaptive { l.adapt(power) }
+    // 帯域幅拡張 A(r z^-1) で全極を原点方向へ縮め、各更新点で安定な部分分離を作る。
+    let radius = l.radius*l.alpha
+    let gain = radius
+    for j in 0..16 {
+        l.coeff[j] = a[j]*gain
+        gain *= radius
+    }
+}
+
+priv fn Lpc.inverse(mut l: Lpc, t: u64) -> f32 {
+    let x = l.raw[t & MASK].to_f64()
+    // 自己相関の4段平滑で周期に同期した係数変動を抑える。
+    // 解析の重心は約496標本前。音声を待たせる追加バッファはない。
+    let weighted = x*0.008
+    for j in 0..17 {
+        let v = l.raw[(t+16384-j)&MASK].to_f64()
+        l.fast[j] = 0.992*l.fast[j]+weighted*v
+        l.mid[j] += 0.008*(l.fast[j]-l.mid[j])
+        l.slow[j] += 0.008*(l.mid[j]-l.slow[j])
+        l.ac[j] += 0.008*(l.slow[j]-l.ac[j])
+        weighted *= 0.9959919678390986
+    }
+    if t%16 == 0 {
+        if l.alpha > 0.0 || l.demand > 0.0 || !l.adaptive { l.solve() }
+        // 16 標本ごとに保存し、最大 128 枠分の履歴を保持。
+        l.delayed[(t/16)&127] = l.coeff
+    }
+    if l.alpha == 0.0 { return x.to_f32() }
+    let e = x
+    for j in 0..16 { e += l.coeff[j]*l.raw[(t+16383-j)&MASK].to_f64() }
+    e.to_f32()
+}
+
+/// D(z)=(warp+z^-1)/(1+warp*z^-1) を単位遅延の代わりに使う。
+/// 各段の出力を y の一次式に分け、直達項も含めて y を解く。
+priv fn Lpc.synthesize(mut l: Lpc, t: u64, e: f32, w: f64) -> f32 {
+    // 過去の残差に最新の強い合成フィルタを掛けると、操作時に音量が跳ねる。
+    // 重なった粒の入力位置の重心で、逆フィルタを掛けた当時の係数を取得する。
+    let source = if l.adaptive && (l.core.pitch != 1.0 || l.core.formant != 1.0) {
+        std.f64.clamp(l.core.read_time,t.to_f64()-2016.0,t.to_f64())
+    } else { t.to_f64()-DELAY.to_f64() }
+    let a = l.delayed[((source+2048.0).to_u64()/16)&127]
+    let offset = 0.0f64
+    let scale = 1.0f64
+    let num = e.to_f64()
+    let den = 1.0f64
+    for j in 0..16 {
+        offset = l.state[j]+w*offset
+        scale *= w
+        num -= a[j]*offset
+        den += a[j]*scale
+    }
+    let y = num/den
+    if !y.is_finite() || y.abs() > 8.0 {
+        l.state = [0.0; 16]
+        return 0.0
+    }
+    let v = y
+    for j in 0..16 {
+        let out = l.state[j]+w*v
+        l.state[j] = v-w*out
+        v = out
+    }
+    y.to_f32()
+}
+
+pub fn Lpc.pull(mut l: Lpc, mut out: [f32]) {
+    for i in 0..out.len() {
+        let t = l.core.ana.next
+        l.core.ana.step(l.raw)
+        let residual = l.inverse(t)
+        l.core.ring[t&MASK] = residual
+        let (low,rest) = l.core.grain_pair(t.to_f64(),t)
+        let e = if l.core.pitch == 1.0 && l.core.formant == 1.0 {
+            l.core.ring[(t+16384-DELAY)&MASK]
+        } else { low+rest }
+        l.warp += std.f64.clamp(l.warp_goal-l.warp,-0.0005,0.0005)
+        let y = l.synthesize(t,e,l.warp)
+        let dry = l.raw[(t+16384-DELAY)&MASK]
+        let ahead = l.raw[(t+16384-DELAY+l.core.tract.lag)&MASK]
+        if l.adaptive {
+            out[i] = l.core.color(t.to_f64(),t,low,y-low,dry,ahead,l.alpha.to_f32(),l.raw)
+        } else {
+            out[i] = l.core.finish(dry,std.f32.clamp(y,-1.0,1.0),ahead)
+        }
+    }
+}
+
+/// ゼロ初期化済みの HAL / CLAP テンプレート専用。設定は最初の render で受け取る。
+pub fn Lpc.prepare_zeroed(mut l: Lpc) {
+    l.core = Changer.new(48000)
+    l.adaptive = true
+    l.radius = 0.97
+}

@@ -42,7 +42,7 @@ brew install --cask gw31415/tap/koe
 
 Koe.app、`koe` コマンド、仮想マイク Koe.driver が入る。ドライバーの導入と削除時は Core Audio が再起動し、録音や再生が一時的に途切れる。手動で同じバージョンのドライバーを導入済みの場合は `--adopt` を付ける。取り外すときは `brew uninstall --cask koe`。
 
-[Releases](https://github.com/gw31415/koe/releases/latest) の ZIP からも使える。Koe.app を Applications に移して起動。旧版の Koe を終了し、ドライバーが未導入または旧版なら **Install…** を選び、macOS の管理者認証に従う。このバージョンには Koe.driver 0.4.1 以降が必要。
+[Releases](https://github.com/gw31415/koe/releases/latest) の ZIP からも使える。Koe.app を Applications に移して起動。旧版の Koe を終了し、ドライバーが未導入または旧版なら **Install…** を選び、macOS の管理者認証に従う。このバージョンには Koe.driver 0.4.2 以降が必要。
 
 ## メニューバー
 
@@ -91,6 +91,13 @@ app/release.sh <keychain-profile>  # Apple の公証と配布 ZIP
 ```
 
 ## 音声処理と遅延
+
+Koe.driver と Koe.clap は 48 kHz で適応的に声道を部分分離する。Pitch と声門マークは原音から求める。安定した母音では声道の影響を弱めてから粒を再配置し、各粒を読み出した時点の係数で共鳴を復元する。Pitch 0 や Pitch と Formant が同じ設定では分離を徐々に解除する。以下の原音を使った補正も併用する。比較用 WAV ツールは末尾に `adaptive` を指定すると配備版の処理になる。
+
+[変換方式の採否と旧版との比較実験](DSP-EVALUATION.md)に再現手順をまとめた。
+
+- 粒を使う経路では、入力の包絡を Formant 倍移動した目標と、実際の変換後の包絡を 4 ms ごとに比較する。周期が安定した区間で約 470 Hz〜4.2 kHz の差を補正する。専用の声道フィルターが効く割合だけこの補正を減らす。
+- Formant を動かす場合は、広帯域の摩擦音や破裂音を固定遅延の原音に近づける。有声区間では高域の周期間差に応じて息の成分を戻す。変換中の音を対象とし、外部のノイズゲートや背景音除去の役割は持たない。
 
 - 48 kHz、モノラル。Core Audio の `WriteMix` で変換し、`ReadInput` は変換済みのリングバッファを読む。読み手の数で変換回数は変わらない。
 - 基音の探索範囲は約 65〜1,200 Hz。約 500 Hz 以上は元の波形で候補を再評価し、強い倍音と基音を区別する。直前の周期にも十分な相関がある場合、倍周期への切り替えを最大約 8 ms 保留し、一瞬だけ音高が半分になるのを防ぐ。

@@ -1215,3 +1215,168 @@ test "周期同期とピッチ変換の切り替えで段差や短時間の音�
         }
     }
 }
+
+test "同時変換で摩擦音と破裂音のタイミングを保持し、ブロック境界に依存しない" {
+    let x: Vec<f32> = []
+    let seed: u64 = 121
+    for i in 0..24000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let noise = 0.1 * (seed.to_f32()/1073741824.0-1.0)
+        x.push(if i < 12000 || i%1200 < 192 { noise } else { 0.0 })
+    }
+    for f in [2.0f32,-2.0,4.0] {
+        let y = run(x,2.0*f,f,15)
+        let z = run(x,2.0*f,f,512)
+        for i in 0..x.len() { assert y[i] == z[i] }
+        assert snr_db(x[2400..12000],y[2400..12000],88) > 35.0
+        assert snr_db(x[12000..24000],y[12000..24000],88) > 9.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lpc_block(mut l: Lpc, input: [f32], mut output: [f32]) {
+    l.push(input)
+    l.pull(mut output)
+}
+
+test "LPC は原音と同じ周期・声門位置で残差を処理する" {
+    let l = Lpc.new(4.0,2.0,0.97)
+    let c = Changer.new(48000)
+    c.set(4.0,2.0)
+    let x = mixed(165.0)
+    let y: [f32; 15] = [0.0; 15]
+    let z: [f32; 15] = [0.0; 15]
+    let changed = false
+    for k in 0..x.len()/15 {
+        let i = k*15
+        lpc_block(mut l,x[i..i+15],mut y)
+        c.push(x[i..i+15])
+        c.pull(mut z,(i+15).to_f64())
+        assert l.core.ana.period == c.ana.period
+        assert l.core.ana.voiced == c.ana.voiced
+        let n = c.ana.mark_count
+        assert l.core.ana.mark_count == n
+        if n > 0 { assert l.core.ana.mark(n-1) == c.ana.mark(n-1) }
+        if (l.core.ring[i&MASK]-x[i]).abs() > 0.001 { changed = true }
+        for j in 0..15 { assert y[j].is_finite() && y[j].abs() <= 1.0 }
+    }
+    assert changed && c.ana.mark_count > 20
+}
+
+test "LPC の逆フィルタと合成は等倍で88標本遅れの原音に戻る" {
+    let x = mixed(220.0)
+    let y: Vec<f32> = Vec.filled(x.len(),0.0)
+    let l = Lpc.new(0.0,0.0,0.99)
+    let i: u64 = 0
+    while i < x.len() {
+        let end = std.num.min(i+32,x.len())
+        lpc_block(mut l,x[i..end],mut y[i..end])
+        i = end
+    }
+    assert snr_db(x,y,88) > 95.0
+}
+
+test "LPC は先頭のインパルスを88標本後に復元し、極端な設定でもブロック長に依存しない" {
+    let x = voice(16384,310.0,1.0)
+    x[0] = 0.1
+    for (p,f) in [(0.0f32,0.0f32),(12.0,-12.0),(-12.0,12.0),(4.0,2.0)] {
+        let a = Lpc.new(p,f,0.97)
+        let b = Lpc.new(p,f,0.97)
+        let y: [f32; 512] = [0.0; 512]
+        let z: [f32; 512] = [0.0; 512]
+        for k in 0..32 {
+            let at = k*512
+            lpc_block(mut a,x[at..at+512],mut y)
+            for i in 0..512 {
+                lpc_block(mut b,x[at+i..at+i+1],mut z[i..i+1])
+                assert y[i] == z[i] && y[i].abs() <= 1.0
+            }
+            if k == 0 && p == 0.0 {
+                for i in 0..88 { assert y[i] == 0.0 }
+                assert (y[88]-0.1).abs() < 0.000001
+            }
+        }
+    }
+}
+
+test "適応分離で周期同期とピッチ変換の切り替えで段差や短時間の音量落ちを作らない" {
+    // 定常母音を途切れさせず200 msごとに設定だけを切り替える。
+    for f0 in [110.0f64, 193.0, 307.0] {
+        let x = voice(76800, f0, 1.0)
+        let y: Vec<f32> = Vec.filled(76800, 0.0)
+        let c = Lpc.unified(0.0,0.0)
+        let pitches = [0.0f32, 2.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0]
+        let formants = [1.6f32, 1.6, 1.6, 1.6, 1.6, 0.0, 1.5, 1.6]
+        for step in 0..8 {
+            c.set(pitches[step], formants[step])
+            let start = step * 9600
+            let jump = 0.0f32
+            let low = 1000.0f32
+            let high = 0.0f32
+            for block in 0..40 {
+                let i = start + block * 240
+                let end = i + 240
+                c.push(x[i..end])
+                c.pull(mut y[i..end])
+            }
+            if step == 0 { continue }
+            // 20 ms 窓なら最低音でも2周期を含む。切替境界そのものも検査する。
+            for window in 0..10 {
+                let power = 0.0f32
+                let i = start + window * 960
+                for j in i..i+960 {
+                    jump = std.f32.max(jump, (y[j] - y[j-1]).abs())
+                    power += y[j] * y[j]
+                }
+                low = std.f32.min(low, power)
+                high = std.f32.max(high, power)
+            }
+            // 入力ピークの1/4以上の段差と、窓間で約3 dB以上の電力差を検出する。
+            provide { std.sys.Host } { std.sys.Stdio.eprintln("f0=$f0 step=$step jump=$jump ratio=${high/low}") }
+            assert jump < 0.075
+            assert low > 0.0 && high < 2.0 * low
+        }
+    }
+}
+
+test "適応分離は原音を88標本後に出し、設定と周期性に応じて分離を増減する" {
+    let l = Lpc.unified(0.0,0.0)
+    let x = mixed(165.0)
+    let y: [f32; 128] = [0.0; 128]
+    for k in 0..x.len()/128 {
+        let i = k*128
+        if k == 40 { l.set(4.0,4.0) }
+        if k == 100 { l.set(4.0,2.0) }
+        lpc_block(mut l,x[i..i+128],mut y)
+        if k < 40 {
+            for j in 0..128 {
+                if i+j < 88 { assert y[j] == 0.0 }
+                else { assert (y[j]-x[i+j-88]).abs() < 0.000001 }
+            }
+        }
+        if k < 100 { assert l.alpha == 0.0 }
+        if k == 300 { assert l.alpha > 0.8 && l.alpha < 1.0 }
+        if k == 445 { assert l.alpha < 0.01 }
+    }
+}
+
+test "適応分離で残差と係数がブロック長に依存せず、極端な変更でも発散しない" {
+    let a = Lpc.unified(4.0,2.0)
+    let b = Lpc.unified(4.0,2.0)
+    let x = mixed(110.0)
+    let y: [f32; 256] = [0.0; 256]
+    let z: [f32; 256] = [0.0; 256]
+    for k in 0..x.len()/256 {
+        if k%27 == 0 {
+            let p = ((k/27)%3).to_f32()*12.0-12.0
+            a.set(p,-p)
+            b.set(p,-p)
+        }
+        let i = k*256
+        lpc_block(mut a,x[i..i+256],mut y)
+        for j in 0..256 {
+            lpc_block(mut b,x[i+j..i+j+1],mut z[j..j+1])
+            assert y[j] == z[j] && y[j].abs() <= 1.0
+        }
+    }
+}

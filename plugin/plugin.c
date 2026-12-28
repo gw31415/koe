@@ -55,7 +55,7 @@ static bool start(const clap_plugin_t *p) {
 
 static void stop(const clap_plugin_t *p) { state(p)->running = false; }
 static void deactivate(const clap_plugin_t *p) { state(p)->active = false; }
-static uint32_t latency(const clap_plugin_t *p) { return state(p)->initial.changer.delay; }
+static uint32_t latency(const clap_plugin_t *p) { return state(p)->initial.changer.core.delay; }
 
 static uint32_t port_count(const clap_plugin_t *p, bool input) {
     (void)p; (void)input;

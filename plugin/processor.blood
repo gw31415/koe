@@ -3,7 +3,7 @@ namespace koe_monitor;
 // A zero return from a failed foreign call must never pass dry audio through.
 @export("koe_monitor_prepare")
 pub fn prepare(mut p: dsp.Processor) -> u32 {
-    p = dsp.Processor.new()
+    p.prepare_zeroed()
     1u32
 }
 

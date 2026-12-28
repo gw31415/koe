@@ -842,6 +842,11 @@ static void test_concurrent(void) {
 }
 
 // ---- 読み込み ----
+// Core Audio loads the factory on a worker with a small stack.
+static void *create_instance(void *factory) {
+    return CFPlugInInstanceCreate(NULL, (CFUUIDRef)factory, kAudioServerPlugInTypeUUID);
+}
+
 static int load(const char *path) {
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), true);
     CFPlugInRef plugin = CFPlugInCreate(NULL, url);
@@ -851,7 +856,14 @@ static int load(const char *path) {
     if (!factories || CFArrayGetCount(factories) != 1) { printf("no factory\n"); return 0; }
     CFUUIDRef factory = CFArrayGetValueAtIndex(factories, 0);
     CHECK(CFPlugInInstanceCreate(NULL, factory, CFUUIDGetConstantUUIDWithBytes(NULL, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16)) == NULL, "wrong type");
-    void *unknown = CFPlugInInstanceCreate(NULL, factory, kAudioServerPlugInTypeUUID);
+    pthread_attr_t attr;
+    pthread_t loader;
+    void *unknown = NULL;
+    if (pthread_attr_init(&attr)) return 0;
+    int rc = pthread_attr_setstacksize(&attr, 512 * 1024);
+    if (!rc) rc = pthread_create(&loader, &attr, create_instance, (void *)factory);
+    pthread_attr_destroy(&attr);
+    if (rc || pthread_join(loader, &unknown)) return 0;
     if (!unknown) {
         char exe[2048];
         snprintf(exe, sizeof exe, "%s/Contents/MacOS/Koe", path);

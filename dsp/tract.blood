@@ -46,7 +46,7 @@ pub struct VocalTract {
     priv step: f32
     priv guard: f32
     priv previous: f32
-    priv amount: f32
+    pub amount: f32
     priv brightness: f32
     pub shaped_air: f32
     pub texture: f32

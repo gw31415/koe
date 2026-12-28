@@ -3,13 +3,16 @@ namespace dsp
 /// ドライバーの WriteMix と、プロセス内モニターが共有する 48 kHz モノラルの変換処理。
 @repr(C)
 pub struct Processor {
-    pub changer: Changer
+    pub changer: Lpc
     pub mix: u64
     pub scratch: [f32; 256]
 }
 
-pub fn Processor.new() -> Processor {
-    Processor { changer: Changer.new(48000), mix: 0xFFFF_FFFF_FFFF_FFFF, scratch: [0.0; 256] }
+/// HAL と CLAP はどちらも calloc 済みの初期状態に一度だけ書き込む。
+/// Core Audio の小さいスタックに Processor 全体の一時コピーを置かない。
+pub fn Processor.prepare_zeroed(mut p: Processor) {
+    p.changer.prepare_zeroed()
+    p.mix = 0xFFFF_FFFF_FFFF_FFFF
 }
 
 /// scratch の先頭 frames 個をインプレースで変換する。
@@ -20,6 +23,5 @@ pub fn Processor.render(mut p: Processor, mix: u64, frames: u64) requires frames
         p.mix = mix
     }
     p.changer.push(p.scratch[0..frames])
-    let end = p.changer.pushed.to_f64()
-    p.changer.pull(mut p.scratch[0..frames], end)
+    p.changer.pull(mut p.scratch[0..frames])
 }

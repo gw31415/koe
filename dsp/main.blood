@@ -19,14 +19,20 @@ pub fn convert(mut c: Changer, x: [f32], mut y: [f32], block: u64, mut ns: Vec<u
 
 pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, BadWav, Usage } {
     let a = std.os.args()
-    if a.len() < 4 || a.len() > 6 {
-        std.sys.Stdio.eprintln("usage: koe-wav in.wav out.wav <pitch> <formant> [block [repeat]]")
+    if a.len() < 4 || a.len() > 7 {
+        std.sys.Stdio.eprintln("usage: koe-wav in.wav out.wav <pitch> <formant> [block [repeat [lpc_radius|adaptive]]]")
         fail Usage {}
     }
     let pitch = std.num.parse_f64(a[2])?.to_f32()
     let formant = std.num.parse_f64(a[3])?.to_f32()
     let block = if a.len() >= 5 { std.num.parse_u64(a[4])? } else { 32 }
-    let repeat = if a.len() == 6 { std.num.parse_u64(a[5])? } else { 1 }
+    let repeat = if a.len() >= 6 { std.num.parse_u64(a[5])? } else { 1 }
+    let adaptive = a.len() == 7 && a[6] == "adaptive"
+    let radius = if adaptive { 0.97 } else if a.len() == 7 { std.num.parse_f64(a[6])? } else { 0.0 }
+    if a.len() == 7 && (!(radius >= 0.5 && radius <= 0.995) || block > 8192) {
+        std.sys.Stdio.eprintln("LPC requires radius 0.5..0.995 and block size 1..8192.")
+        fail Usage {}
+    }
     let bytes = std.sys.Fs.read(a[0])?
     let audio = parse_wav(bytes)?
     if audio.rate != 48000 || block == 0 || repeat == 0 {
@@ -39,11 +45,25 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.I
     let raw_max: u64 = 0
     let latency: u64 = 0
     for r in 0..repeat {
-        let c = Changer.new(audio.rate)
-        c.set(pitch, formant)
-        latency = c.latency_samples()
         let ns: Vec<u64> = Vec.with_capacity(audio.samples.len() / block + 1)
-        convert(mut c, audio.samples, mut y, block, mut ns)
+        if radius > 0.0 {
+            let lpc = if adaptive { Lpc.unified(pitch,formant) } else { Lpc.new(pitch,formant,radius) }
+            latency = lpc.core.latency_samples()
+            let at: u64 = 0
+            while at < y.len() {
+                let end = std.num.min(at+block,y.len())
+                lpc.push(audio.samples[at..end])
+                let start = std.perf.now_ns()
+                lpc.pull(mut y[at..end])
+                ns.push(std.perf.now_ns()-start)
+                at = end
+            }
+        } else {
+            let c = Changer.new(audio.rate)
+            c.set(pitch, formant)
+            latency = c.latency_samples()
+            convert(mut c, audio.samples, mut y, block, mut ns)
+        }
         for i in 0..ns.len() {
             raw_max = std.num.max(raw_max, ns[i])
             if r == 0 {
@@ -60,7 +80,9 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.I
         worst = std.num.max(worst, best[i])
         sum += best[i]
     }
+    best.sort()
+    let p99: u64 = if best.len() == 0 { 0 } else { best[best.len()*99/100] }
     let calls = std.num.max(best.len(), 1)
     std.sys.Stdio.eprintln("latency_samples=$latency block=$block calls=${best.len()} repeat=$repeat")
-    std.sys.Stdio.eprintln("pull_max_us=${worst.to_f64() / 1000.0} pull_mean_us=${sum.to_f64() / calls.to_f64() / 1000.0} pull_raw_max_us=${raw_max.to_f64() / 1000.0}")
+    std.sys.Stdio.eprintln("pull_max_us=${worst.to_f64() / 1000.0} pull_mean_us=${sum.to_f64() / calls.to_f64() / 1000.0} pull_p99_us=${p99.to_f64() / 1000.0} pull_raw_max_us=${raw_max.to_f64() / 1000.0}")
 }

@@ -127,7 +127,7 @@ const OFF: u64 = 0xFFFF_FFFF_FFFF_FFFF
 // 大きな Changer は初期化時だけ作る。時刻が飛んだときは初期状態を複写する。
 @c_fn("koe_prepare")
 fn prepare(mut p: dsp.Processor) {
-    p = dsp.Processor.new()
+    p.prepare_zeroed()
 }
 
 pub extern service ProcessorFns {

@@ -49,6 +49,7 @@ pub struct Grain {
 /// 固定長の配列だけで作る。C のコールバックの clientData としてそのまま `mut` で受け取れるようにするため。
 @repr(C)
 pub struct Changer {
+    pub texture: Texture
     pub air: Air
     pub air_level: f32
     pub align_energy: f32
@@ -81,6 +82,7 @@ pub struct Changer {
     pub previous: Grain
     pub newest: u64
     pub s_last: f64
+    pub read_time: f64
     pub used_mark: u64
     pub pitch: f32
     pub formant: f32
@@ -109,6 +111,7 @@ pub fn Changer.new(sample_rate: u32) -> Changer requires sample_rate >= 8000 && 
     let delay = scaled(DELAY, rate)
     let pre = scaled(PRE, rate)
     Changer {
+        texture: Texture.new(),
         air: Air.new(),
         air_level: 0.0, align_energy: 0.0, align_product: 0.0, air_mix: 0.0, share: 0.0, velocity: 1.0, seam: 0.0, fade: 1.0, startfade: 0.0, center: 0.0, lastcenter: 0.0,
         rate,
@@ -131,7 +134,7 @@ pub fn Changer.new(sample_rate: u32) -> Changer requires sample_rate >= 8000 && 
         newest: 0,
         // 最初の粒も入力の先頭を読むときには立ち上がりきっているようにする。
         s_last: delay.to_f64() - UNVOICED_HOP * rate,
-        used_mark: 0,
+        read_time: 0.0, used_mark: 0,
         pitch: 1.0,
         formant: 1.0,
         prev_end: 0.0,
@@ -197,45 +200,18 @@ priv fn Changer.render(mut c: Changer, pos: f64) -> f32 {
     while c.ana.next <= t {
         c.ana.step(c.ring)
     }
-    c.schedule(pos)
-    let sum: f32 = 0.0
-    let weight: f32 = 0.0
-    // Walk live slots in ascending order to preserve floating-point summation.
-    let pending = c.active
-    while pending != 0u64 {
-        let k = pending.trailing_zeros()
-        pending &= pending - 1u64
-        let g = c.grains[k]
-        if pos >= g.fall + g.down.to_f64() {
-            c.grains[k].on = false
-            c.active ^= 1u64 << k
-            continue
-        }
-        let up = c.ramp_at((pos - g.onset) * c.ramp_len.to_f64() / g.up.to_f64())
-        let down = c.ramp_at((pos - g.fall) * c.ramp_len.to_f64() / g.down.to_f64())
-        let w = up * (1.0 - down)
-        weight += w
-        let at = g.a + g.speed * (pos - g.s)
-        let limit = t.to_f64() - g.band.radius.to_f64()
-        let read = std.f64.min(at, limit)
-        // 窓で切り出す前に低次成分を分離し、周期ごとの音量変調を避ける。
-        sum += w * g.gain * (c.kernel.read(c.ring, read, g.band) - g.low.at(read))
-    }
-    let latest = c.grains[c.newest]
-    // 低次成分にはフォルマント倍率・窓の減衰・尾部の反復を掛けない。
-    // 声門マーク間をピッチ倍率で進み、次の粒の立ち上がりだけで交差させる。
-    let low = latest.low.at(latest.a + latest.pitch * (pos - latest.s))
-    if pos < latest.onset + latest.up.to_f64() {
-        let prev = c.previous
-        let before = prev.low.at(prev.a + prev.pitch * (pos - prev.s))
-        let mix = c.ramp_at((pos - latest.onset) * c.ramp_len.to_f64() / latest.up.to_f64())
-        low = before + mix * (low - before)
-    }
-    let rest = c.tail.mix(sum, weight, latest.voiced && latest.speed > 1.0)
-    let wet = c.resonance.mix(low, rest, latest.correction)
+    let (low,rest) = c.grain_pair(pos,t)
     let at = pos - c.delay.to_f64()
     let dry = c.kernel.read(c.ring, at, c.input_band)
-    // ピッチが同じでフォルマントだけを小幅に上げた有声音に限定。
+    let ahead = c.kernel.read(c.ring, at + c.tract.lag.to_f64() * c.rate, c.input_band)
+    c.color(pos,t,low,rest,dry,ahead,0.0,c.ring)
+}
+
+/// 分離済みの共鳴を二重に増幅しないよう、未分離分だけ従来の補正を使う。
+@inline(always)
+pub fn Changer.color(mut c: Changer, pos: f64, t: u64, low: f32, rest: f32, dry: f32, ahead: f32, separated: f32, raw: [f32]) -> f32 {
+    let latest = c.grains[c.newest]
+    let wet = c.resonance.mix(low, rest, latest.correction*(1.0-separated))
     let target = if latest.pitch == 1.0 && latest.voiced {
         std.f32.min(1.0, latest.correction * 4.0) * std.f32.clamp((1.2 - latest.speed.to_f32()) / 0.1, 0.0, 1.0)
     } else { 0.0 }
@@ -243,9 +219,7 @@ priv fn Changer.render(mut c: Changer, pos: f64) -> f32 {
     let strength = if c.pitch == 1.0 {
         std.f32.clamp((f - 1.0) / 0.025, 0.0, 1.0) * std.f32.clamp((1.19 - f) / 0.08, 0.0, 1.0)
     } else { 0.0 }
-    // 同じ周波数の入力包絡に戻すと、本来動くはずの母音の山まで消える。
-    let model = c.envelope.mix(dry, wet + strength * (low + rest - wet), target * (1.0 - strength))
-    let ahead = c.kernel.read(c.ring, at + c.tract.lag.to_f64() * c.rate, c.input_band)
+    let model = c.envelope.mix(dry, wet + strength * (low + rest - wet), target * (1.0 - strength)*(1.0-separated))
     let classic = soft_limit(c.tract.mix(dry, ahead, model, c.formant, c.pitch, c.rate, c.ana))
     let u = std.f32.clamp((c.formant-1.0)/0.075,0.0,1.0)
     let v = std.f32.clamp((1.185-c.formant)/0.075,0.0,1.0)
@@ -254,7 +228,7 @@ priv fn Changer.render(mut c: Changer, pos: f64) -> f32 {
         c.velocity = std.f32.clamp(c.formant,1.0,1.18) }
     c.share += (goal-c.share)/(if goal > c.share { 72.0 } else { 52.0 })
     c.velocity += std.f32.clamp(std.f32.clamp(c.formant,1.0,1.18)-c.velocity,-0.0001,0.0001)
-    let wet = c.warp(pos,t)
+    let wet = c.warp(pos,t,raw)
     // 非周期音で二つの経路を混ぜると読み位置が一致した瞬間だけ電力が戻る。
     // 正の相関に応じて等電力補正を弱め、逆相でも利得は√2を超えない。
     let mixed = classic + c.share*(wet-classic)
@@ -266,16 +240,29 @@ priv fn Changer.render(mut c: Changer, pos: f64) -> f32 {
     let gain = 1.0 + c.air_level * (1.0 / std.f32.sqrt(1.0 - loss) - 1.0)
     // 混合前に両経路ともリミット済み。大音量では追加利得だけを抑える。
     let result = mixed * (1.0 + (gain - 1.0) * std.f32.clamp((1.0 - mixed.abs()) * 2.0, 0.0, 1.0))
+    c.finish(dry,result,ahead)
+}
+
+@inline(always)
+pub fn Changer.finish(mut c: Changer, dry: f32, result: f32, ahead: f32) -> f32 {
     let quality = c.ana.periodicity
     let hz = 48000.0*c.rate.to_f32()*std.f32.max(1.0,c.pitch)/std.f32.max(1.0,c.ana.period)
     let voice = if c.ana.voiced {
         std.f32.clamp((quality-0.45)/0.3,0.0,1.0)*std.f32.clamp((320.0-hz)/100.0,0.0,1.0)
     } else { 0.0 }
     let enabled = c.pitch != 1.0 || c.formant != 1.0
-    c.air.sample(dry, result, voice, enabled)
+    c.air.formant = c.formant
+    c.air.width = std.f32.clamp(hz/46.875*1.25,3.5,12.0)
+    let shift = std.f32.clamp((c.pitch-c.formant).abs()*12.0,0.0,1.0)
+    let confidence = if c.ana.voiced { std.f32.clamp((quality-0.58)*3.0,0.0,1.0) } else { 0.0 }
+    c.air.correction = 0.75*shift*confidence*(1.0-c.tract.amount)
+    let output = c.air.sample(dry, result, voice, enabled)
+    let amount = std.f32.clamp((c.formant-1.0).abs()*32.0,0.0,1.0)
+    let clean = c.texture.apply(dry,output,ahead,c.ana.period/c.rate.to_f32(),c.ana.voiced,amount)
+    if amount == 0.0 { output } else { clean }
 }
 
-priv fn Changer.warp(mut c: Changer, pos: f64, t: u64) -> f32 {
+priv fn Changer.warp(mut c: Changer, pos: f64, t: u64, raw: [f32]) -> f32 {
     let d = c.delay.to_f64()
     let at = pos - d
     if pos >= c.seam {
@@ -290,8 +277,8 @@ priv fn Changer.warp(mut c: Changer, pos: f64, t: u64) -> f32 {
             for i in 0..256 {
                 let j = (at + width*0.5 - (i.to_f64()+0.5)*p/128.0)
                 let b = std.f64.min(j,t.to_f64()).to_u64()
-                let v = c.ring[b & MASK].to_f64()
-                let u = c.ring[(b-2) & MASK].to_f64()
+                let v = raw[b & MASK].to_f64()
+                let u = raw[(b-2) & MASK].to_f64()
                 let e = v*v*0.008 + (v-u)*(v-u)
                 let angle = (i.to_f64()+0.5)*std.f64.PI/64.0
                 q += e*std.f64.sin(angle)
@@ -313,25 +300,25 @@ priv fn Changer.warp(mut c: Changer, pos: f64, t: u64) -> f32 {
     let band = Band.new(speed*c.rate)
     let top = t.to_f64()-std.f64.max(scaled(35,c.rate).to_f64(),band.radius.to_f64())
     let right = std.f64.min(at + (speed-1.0)*(pos-c.center), top)
-    let out = c.kernel.read(c.ring,right,band) - c.lo(right)*0.42
+    let out = c.kernel.read(raw,right,band) - c.lo(right,raw)*0.42
     let z = std.f64.clamp((pos-c.startfade)/c.fade,0.0,1.0)
     if z < 1.0 {
         let left = std.f64.min(at + (speed-1.0)*(pos-c.lastcenter), top)
         let w = (0.5-0.5*std.f64.cos(std.f64.PI*z)).to_f32()
-        out = w*out + (1.0-w)*(c.kernel.read(c.ring,left,band) - c.lo(left)*0.42)
+        out = w*out + (1.0-w)*(c.kernel.read(raw,left,band) - c.lo(left,raw)*0.42)
         out *= 1.0 + c.air_mix * (1.0 / std.f32.sqrt(w*w + (1.0-w)*(1.0-w)) - 1.0)
     }
-    soft_limit(out*std.f32.sqrt(c.velocity)+c.lo(at)*0.42)
+    soft_limit(out*std.f32.sqrt(c.velocity)+c.lo(at,raw)*0.42)
 }
-priv fn Changer.lo(c: Changer, pos: f64) -> f32 {
+priv fn Changer.lo(c: Changer, pos: f64, raw: [f32]) -> f32 {
     let span = scaled(35,c.rate)
     if pos < std.f64.max(60.0,span.to_f64()) { return 0.0 }
     let n = pos.to_u64()
     let sum = 0.0
     let diff = 0.0
     for i in 0..span {
-        let l = c.ring[(n-i) & MASK].to_f64()
-        let r = c.ring[(n+i+1) & MASK].to_f64()
+        let l = raw[(n-i) & MASK].to_f64()
+        let r = raw[(n+i+1) & MASK].to_f64()
         sum += (span.to_f64()-i.to_f64())*l + (span.to_f64()-1.0-i.to_f64())*r
         diff += r-l
     }
@@ -508,4 +495,48 @@ priv fn Changer.add(mut c: Changer, next: Grain) {
     c.active |= 1u64 << slot
     c.newest = slot
     c.s_last = g.s
+}
+
+/// 解析の入力とは独立に、ring にある信号を原音由来のマークで再配置する。
+@inline(always)
+pub fn Changer.grain_pair(mut c: Changer, pos: f64, t: u64) -> (f32,f32) {
+    c.schedule(pos)
+    let sum: f32 = 0.0
+    let weight: f32 = 0.0
+    // Walk live slots in ascending order to preserve floating-point summation.
+    let center = 0.0f64
+    let pending = c.active
+    while pending != 0u64 {
+        let k = pending.trailing_zeros()
+        pending &= pending - 1u64
+        let g = c.grains[k]
+        if pos >= g.fall + g.down.to_f64() {
+            c.grains[k].on = false
+            c.active ^= 1u64 << k
+            continue
+        }
+        let up = c.ramp_at((pos - g.onset) * c.ramp_len.to_f64() / g.up.to_f64())
+        let down = c.ramp_at((pos - g.fall) * c.ramp_len.to_f64() / g.down.to_f64())
+        let w = up * (1.0 - down)
+        weight += w
+        let at = g.a + g.speed * (pos - g.s)
+        let limit = t.to_f64() - g.band.radius.to_f64()
+        let read = std.f64.min(at, limit)
+        center += read*w.to_f64()
+        // 窓で切り出す前に低次成分を分離し、周期ごとの音量変調を避ける。
+        sum += w * g.gain * (c.kernel.read(c.ring, read, g.band) - g.low.at(read))
+    }
+    if weight > 0.01 { c.read_time = center/weight.to_f64() }
+    let latest = c.grains[c.newest]
+    // 低次成分にはフォルマント倍率・窓の減衰・尾部の反復を掛けない。
+    // 声門マーク間をピッチ倍率で進み、次の粒の立ち上がりだけで交差させる。
+    let low = latest.low.at(latest.a + latest.pitch * (pos - latest.s))
+    if pos < latest.onset + latest.up.to_f64() {
+        let prev = c.previous
+        let before = prev.low.at(prev.a + prev.pitch * (pos - prev.s))
+        let mix = c.ramp_at((pos - latest.onset) * c.ramp_len.to_f64() / latest.up.to_f64())
+        low = before + mix * (low - before)
+    }
+    let rest = c.tail.mix(sum, weight, latest.voiced && latest.speed > 1.0)
+    (low,rest)
 }

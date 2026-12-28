@@ -1,0 +1,78 @@
+namespace dsp
+
+/// 48 kHz 出力時間軸で非周期成分を検出。過去の入力だけを参照する。
+@repr(C)
+pub struct Texture {
+    priv history: [f32; 1024]
+    priv pos: u64
+    priv fast: f32
+    priv slow: f32
+    priv previous: f32
+    priv burst: f32
+    priv power: f32
+    priv slope: f32
+    priv lag2: f32
+    priv high: f32
+    priv pair: f32
+    priv error: f32
+    priv mix: f32
+    priv air: f32
+    priv hp: f32
+    priv last: f32
+}
+
+pub fn Texture.new() -> Texture {
+    Texture { history: [0.0; 1024], pos: 0, fast: 0.0, slow: 0.0, previous: 0.0, burst: 0.0, power: 0.0, slope: 0.0,
+        lag2: 0.0, high: 0.0, pair: 0.0, error: 0.0, mix: 0.0, air: 0.0,
+        hp: 0.0, last: 0.0 }
+}
+
+priv fn fade(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+
+pub fn Texture.apply(mut b: Texture, x: f32, y: f32, ahead: f32, period: f32, voiced: bool, amount: f32) -> f32 {
+    // 既存の先読みで広帯域の破裂を検出。低域だけの母音開始は通さない。
+    let edge = ahead-b.previous
+    b.previous = ahead
+    b.fast += (edge*edge-b.fast)*0.16
+    b.slow += (edge*edge-b.slow)*0.002
+    let onset = fade((b.fast/(b.slow+0.0000001)-6.0)*0.12)
+    let bright = fade((b.fast/(b.power+0.000001)-0.10)*3.0)
+    b.burst = std.f32.max(b.burst*0.994,onset*bright)
+    let i = b.pos
+    let prev = b.history[(i+1023)&1023]
+    let prev2 = b.history[(i+1022)&1023]
+    b.history[i] = x
+    b.pos = (i+1)&1023
+    let d = x-prev
+    let h = d-(prev-prev2)
+    // 差信号を2段の高域通過に通し、低域の原音の混入を防ぐ。
+    let delta = x-y
+    b.last += 0.38*(delta-b.last)
+    let first = delta-b.last
+    b.hp += 0.38*(first-b.hp)
+    let residual = first-b.hp
+    // 二次差分の周期間誤差。線形補間で高域が消えるのを避け、整数遅延を使う。
+    let j = (i+1024-std.f32.clamp(period+0.5,40.0,739.0).to_u64())&1023
+    let old = b.history[j]-2.0*b.history[(j+1023)&1023]+b.history[(j+1022)&1023]
+    b.pair += (h*h+old*old-b.pair)*0.006
+    b.error += ((h-old)*(h-old)-b.error)*0.006
+    b.power += (x*x-b.power)*0.009
+    b.slope += (d*d-b.slope)*0.009
+    b.lag2 += ((x-prev2)*(x-prev2)-b.lag2)*0.009
+    b.high += (h*h-b.high)*0.009
+    // 1,2 サンプル差分の双方を確認。高域の純音を摩擦と誤認しない。
+    let scale = b.power+1.0e-10
+    let noise = fade((b.slope/scale-0.065)*10.0) * fade((b.lag2/scale-0.16)*5.0)
+    let diffuse = fade((b.error/(b.pair+1.0e-10)-0.36)*2.5)
+    let broad = fade((b.high/(b.slope+1.0e-10)-0.18)*4.0)
+    // 単一正弦では E[Δ²x²] E[x²] ≈ E[Δx²]²。狭帯域信号を除外。
+    let spread = fade((1.0-b.slope*b.slope/(scale*b.high+1.0e-20)-0.05)*6.0)
+    let attack = fade(2.0*b.burst)*fade(5.0*spread)*broad
+    let target = if voiced { attack*noise } else { std.f32.max(attack,noise*broad*spread) }
+    b.mix += (target-b.mix)*(if target > b.mix { 0.10 } else { 0.035 })
+    // 有声中は高域だけを戻す。
+    let breath = if voiced { diffuse*broad*spread } else { 0.0 }
+    b.air += (breath-b.air)*0.012
+    let z = y + amount*(b.mix*(x-y)+0.75*(1.0-b.mix)*b.air*residual)
+    std.f32.clamp(z,-1.0,1.0)
+}

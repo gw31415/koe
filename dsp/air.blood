@@ -13,6 +13,9 @@ pub struct Air {
     priv pos: u64
     priv tick: u64
     priv strength: f32
+    pub formant: f32
+    pub width: f32
+    pub correction: f32
 }
 
 pub fn Air.new() -> Air {
@@ -23,24 +26,27 @@ pub fn Air.new() -> Air {
         cosine[i] = std.f64.cos(std.f64.TAU * i.to_f64() / 1024.0).to_f32()
     }
     Air { dry: [0.0; 1024], wet: [0.0; 1024], window, cosine,
-        taps: [0.0; 96], step: [0.0; 96], pos: 0, tick: 0, strength: 0.0 }
+        taps: [0.0; 96], step: [0.0; 96], pos: 0, tick: 0, strength: 0.0, formant: 1.0, width: 4.0, correction: 0.0 }
 }
 
 priv fn unit(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
 
 /// Bins 86..202 inclusive. Median resists narrow harmonic peaks.
-priv fn Air.band(a: Air, samples: [f32], mut mag: [f32]) -> (f32, f32) {
+priv fn Air.band(a: Air, samples: [f32], mut mag: [f32], mut spectrum: [f32]) -> (f32, f32) {
     let re: [f32; 1024] = [0.0; 1024]
     let im: [f32; 1024] = [0.0; 1024]
     for i in 0..1024 { re[i] = samples[(a.pos+i)&1023] * a.window[i] }
     fft(mut re, mut im, a.cosine, false)
+    for i in 0..spectrum.len() {
+        spectrum[i] = std.f32.sqrt(re[i]*re[i]+im[i]*im[i])
+    }
     let sorted: [f32; 117] = [0.0; 117]
     let power = 0.0f32
     for i in 0..117 {
         let k = i+86
         let p = re[k]*re[k]+im[k]*im[k]
         power += p
-        let m = std.f32.sqrt(p)
+        let m = spectrum[k]
         mag[i] = m
         let j = i
         while j > 0 && sorted[j-1] > m {
@@ -54,16 +60,18 @@ priv fn Air.band(a: Air, samples: [f32], mut mag: [f32]) -> (f32, f32) {
 
 priv fn Air.update(mut a: Air, voice: f32) {
     let target: [f32; 96] = [0.0; 96]
-    if voice > 0.0 {
+    if voice > 0.0 || a.correction > 0.0 {
+        let input: [f32; 208] = [0.0; 208]
+        let output: [f32; 208] = [0.0; 208]
         let mag: [f32; 117] = [0.0; 117]
-        let (src, level) = a.band(a.dry, mut mag)
-        let (dst, wet_level) = a.band(a.wet, mut mag)
+        let (src, level) = a.band(a.dry, mut mag, mut input)
+        let (dst, wet_level) = a.band(a.wet, mut mag, mut output)
         let ratio = src/(dst+1.0e-9)
         let loss = unit((ratio-1.0)/0.42)
         let gate = voice*unit((level-0.0001)/0.0006)*unit((0.028-std.f32.max(level,wet_level))/0.016)
-        let desired = gate*(1.35+0.65*loss)*unit((ratio-0.4)/0.45)
+        let desired = gate*(1.35+0.65*loss)*unit((ratio-0.85)/0.15)
         a.strength = std.f32.min(desired, 0.45*a.strength+0.55*desired)
-        if a.strength > 0.0 {
+        if a.strength > 0.0 || a.correction > 0.0 {
             let re: [f32; 1024] = [0.0; 1024]
             let im: [f32; 1024] = [0.0; 1024]
             for i in 0..117 {
@@ -73,6 +81,9 @@ priv fn Air.update(mut a: Air, voice: f32) {
                 let mask = unit(4.0-mag[i]/(dst+1.0e-9))
                 re[k] = std.f32.log2(1.0+0.6*a.strength*edge*mask)
                 re[1024-k] = re[k]
+            }
+            if a.correction > 0.0 {
+                a.match_envelope(input,output,mut re)
             }
             fft(mut re, mut im, a.cosine, true)
             // Real cepstrum -> causal impulse response. Double positive quefrencies.
@@ -123,4 +134,59 @@ test "Air D boosts diffuse energy only in voiced speech and bypasses neutral set
         }
     }
     assert output > 1.2*input && output < 1.8*input
+}
+
+/// 倍音の谷を追わないよう、入出力の広い方の倍音間隔で両包絡を平均する。
+/// 中心は連続値。最大 12 ビン、中心は 5〜178 ビン。
+priv fn local_mean(mag: [f32], center: f32, width: f32) -> f32 {
+    let n = center.to_u64()
+    let start = if n > 12 { n-12 } else { 0 }
+    let sum = 0.0f32
+    let norm = 0.0f32
+    for i in start..n+14 {
+        let w = std.f32.max(0.0,width-(center-i.to_f32()).abs())
+        sum += mag[i]*w
+        norm += w
+    }
+    sum/norm
+}
+
+/// 変換された粒に残る包絡誤差を、Air と同じ最小位相 FIR で補正。
+/// 共通の利得は除き、弱い帯域やスペクトルの谷で増幅が暴れるのを防ぐ。
+priv fn Air.match_envelope(a: Air, input: [f32], output: [f32], mut re: [f32]) {
+    let shape: [f32; 90] = [0.0; 90]
+    let peak = 0.0f32
+    for k in 4..90 { peak = std.f32.max(peak,std.f32.max(input[k],output[k])) }
+    let floor = 1.0e-6 + 0.018*peak
+    let mean = 0.0f32
+    for k in 10..90 {
+        let src = local_mean(input,k.to_f32()/a.formant,a.width)
+        let dst = local_mean(output,k.to_f32(),a.width)
+        shape[k] = std.f32.log2((src+floor)/(dst+floor))
+        mean += shape[k]/80.0
+    }
+    for k in 10..90 {
+        let edge = unit((k.to_f32()-10.0)/7.0)*unit((90.0-k.to_f32())/14.0)
+        let change = std.f32.clamp(shape[k]-mean,-0.65,0.65)
+        re[k] += edge*a.correction*change
+        re[1024-k] = re[k]
+    }
+}
+
+test "声道補正は倍率の上下に対応し、過剰な共鳴を抑えて低域を保つ" {
+    let a = Air.new()
+    let src: [f32; 208] = [1.0; 208]
+    let dst: [f32; 208] = [1.0; 208]
+    for i in 36..45 { src[i] = 5.0 }
+    for i in 56..65 { dst[i] = 5.0 }
+    a.correction = 0.75
+    for ratio in [0.75f32,1.25] {
+        let re: [f32; 1024] = [0.0; 1024]
+        a.formant = ratio
+        a.match_envelope(src,dst,mut re)
+        let center = (40.0*ratio).to_u64()
+        assert re[center] > 0.3 && re[60] < -0.3
+        assert re[center] == re[1024-center] && re[8] == 0.0
+        for k in 0..1024 { assert re[k].abs() < 0.5 }
+    }
 }
