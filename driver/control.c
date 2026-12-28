@@ -75,3 +75,38 @@ int32_t koe_set_mix(Control *c, int32_t pid, CFTypeRef data) {
     os_unfair_lock_unlock(&c->lock);
     return result;
 }
+
+// HAL apv1, CFData "APV1" + published byte. Never used from render callbacks.
+#include <CoreAudio/AudioServerPlugIn.h>
+#include <dispatch/dispatch.h>
+static _Atomic uint32_t koe_private;
+static AudioServerPlugInHostRef visibility_host;
+static dispatch_queue_t visibility_queue;
+#define VisibilityKey CFSTR("dev.amas.koe.private.v1")
+void koe_visibility_init(AudioServerPlugInHostRef h) {
+    visibility_host=h;
+    visibility_queue=dispatch_queue_create("dev.amas.koe.visibility",DISPATCH_QUEUE_SERIAL);
+    CFPropertyListRef saved=NULL;
+    if(h && h->CopyFromStorage && !h->CopyFromStorage(h,VisibilityKey,&saved) && saved) {
+        koe_private=CFEqual(saved,kCFBooleanTrue);
+        CFRelease(saved);
+    }
+}
+uint32_t koe_hidden(void) {return koe_private;}
+CFDataRef koe_visibility(void) {
+    UInt8 packet[]={'A','P','V','1',!koe_private};
+    return CFDataCreate(NULL,packet,5);
+}
+static void persist_visibility(void *unused) {
+    (void)unused;
+    AudioServerPlugInHostRef h=visibility_host;
+    if(h && h->WriteToStorage) h->WriteToStorage(h,VisibilityKey,koe_private?kCFBooleanTrue:kCFBooleanFalse);
+}
+int32_t koe_publish(CFDataRef value) {
+    if(!value || CFGetTypeID(value)!=CFDataGetTypeID() || CFDataGetLength(value)!=5) return -1;
+    const UInt8 *p=CFDataGetBytePtr(value);
+    if(memcmp(p,"APV1",4) || p[4]>1) return -1;
+    if(atomic_exchange(&koe_private,!p[4])==!p[4]) return 0;
+    if(visibility_queue) dispatch_async_f(visibility_queue,NULL,persist_visibility);
+    return 1;
+}

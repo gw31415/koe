@@ -147,6 +147,7 @@ fn koe_release(driver: u64) -> u32 {
 fn koe_initialize(driver: u64, host: u64) -> i32 {
     provide { std.Unsafe } {
         wr64(driver + AT_HOST, host)
+        provide { Cf } { Cf.visibility_init(host) }
         OK
     }
 }

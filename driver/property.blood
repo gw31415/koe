@@ -22,7 +22,7 @@ const SEL_RELATED: u32 = 0x616B696Eu32
 const SEL_CLOCK_DOMAIN: u32 = 0x636C6B64u32
 const SEL_ALIVE: u32 = 0x6C69766Eu32
 const SEL_RUNNING: u32 = 0x676F696Eu32
-const SEL_CAN_DEFAULT: u32 = 0x64666C74u32
+pub const SEL_CAN_DEFAULT: u32 = 0x64666C74u32
 const SEL_CAN_SYSTEM: u32 = 0x73666C74u32
 const SEL_LATENCY: u32 = 0x6C746E63u32
 const SEL_STREAMS: u32 = 0x73746D23u32
@@ -30,7 +30,8 @@ const SEL_CONTROLS: u32 = 0x6374726Cu32
 const SEL_SAFETY: u32 = 0x73616674u32
 pub const SEL_RATE: u32 = 0x6E737274u32
 const SEL_RATES: u32 = 0x6E737223u32
-const SEL_HIDDEN: u32 = 0x6869646Eu32
+pub const SEL_PUBLIC: u32 = 0x61707631 // apv1
+pub const SEL_HIDDEN: u32 = 0x6869646Eu32
 const SEL_STEREO: u32 = 0x64636832u32
 const SEL_LAYOUT: u32 = 0x73726E64u32
 const SEL_ZERO_PERIOD: u32 = 0x72696E67u32
@@ -162,9 +163,9 @@ fn device_property(sel: u32, scope: u32, live: Live) -> Reply {
     if sel == SEL_NAME { return text(.Name) }
     if sel == SEL_MANUFACTURER { return text(.Manufacturer) }
     if sel == SEL_CUSTOM {
-        return array(12, 24, [pair(SEL_MIX, TYPE_PLIST), pair(0, SEL_MONITOR), pair(TYPE_PLIST, 0), 0, 0, 0, 0])
+        return array(12, 36, [pair(SEL_MIX, TYPE_PLIST), pair(0, SEL_MONITOR), pair(TYPE_PLIST, 0), pair(SEL_PUBLIC, TYPE_PLIST), 0, 0, 0])
     }
-    if (sel == SEL_MIX || sel == SEL_MONITOR) && scope == SCOPE_GLOBAL { return words(8, [0u64; 7]) }
+    if (sel == SEL_MIX || sel == SEL_MONITOR || sel == SEL_PUBLIC) && scope == SCOPE_GLOBAL { return words(8, [0u64; 7]) }
     if sel == SEL_DEVICE_UID { return text(.Uid) }
     if sel == SEL_MODEL_UID { return text(.ModelUid) }
     if sel == SEL_OWNED || sel == SEL_STREAMS { return scoped_streams(scope) }
@@ -219,7 +220,7 @@ pub fn property(object: u32, sel: u32, scope: u32, live: Live) -> Reply {
 }
 
 pub fn settable(object: u32, sel: u32) -> bool {
-    if object == OBJ_DEVICE { return sel == SEL_RATE || sel == SEL_MIX || sel == SEL_MONITOR }
+    if object == OBJ_DEVICE { return sel == SEL_RATE || sel == SEL_MIX || sel == SEL_MONITOR || sel == SEL_PUBLIC }
     if object == OBJ_STREAM_IN || object == OBJ_STREAM_OUT {
         return sel == SEL_ACTIVE || sel == SEL_VIRTUAL_FORMAT || sel == SEL_PHYSICAL_FORMAT
     }

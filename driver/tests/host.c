@@ -97,7 +97,7 @@ static const Prop props[] = {
     { DEV, kAudioDevicePropertyDeviceCanBeDefaultDevice, U32, SAME(4), { 0, 1, 0 }, 0, NULL },
     P_U32(DEV, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, 0),
     { DEV, kAudioDevicePropertyLatency, U32, SAME(4), { 0, 88, 0 }, 0, NULL },
-    { DEV, kAudioObjectPropertyCustomPropertyInfoList, CUSTOM, SAME(24), SAME(0), 0, NULL },
+    { DEV, kAudioObjectPropertyCustomPropertyInfoList, CUSTOM, SAME(36), SAME(0), 0, NULL },
     P_U32(DEV, kAudioDevicePropertySafetyOffset, 0),
     { DEV, kAudioObjectPropertyControlList, IDS, SAME(0), SAME(0), 0, NULL },
     { DEV, kAudioDevicePropertyNominalSampleRate, F64, SAME(8), SAME(0), 1, NULL },
@@ -156,6 +156,7 @@ static void check_value(const Prop *p, int sc, const void *d) {
         CHECK(l->mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelDescriptions && l->mChannelBitmap == 0 &&
               l->mNumberChannelDescriptions == 1 && l->mChannelDescriptions[0].mChannelLabel == kAudioChannelLabel_Mono, "layout"); break; }
     case CUSTOM:
+        CHECK(u[6]=='apv1' && u[7]==kAudioServerPlugInCustomPropertyDataTypeCFPropertyList && !u[8], "publication descriptor");
         CHECK(u[0] == 'ac01' && u[1] == kAudioServerPlugInCustomPropertyDataTypeCFPropertyList &&
               u[2] == kAudioServerPlugInCustomPropertyDataTypeNone, "mix property descriptor");
         CHECK(u[3] == 'dmon' && u[4] == kAudioServerPlugInCustomPropertyDataTypeCFPropertyList &&
