@@ -2,6 +2,7 @@
 # Run after app/build.sh with the name of a notarytool keychain profile.
 set -euo pipefail
 cd "$(dirname "$0")/build"
+../../plugin/tests/run.sh "$PWD/Koe.app"
 xcrun notarytool submit Koe.zip --keychain-profile "${1:?keychain profile required}" --wait
 xcrun stapler staple Koe.app
 xcrun stapler validate Koe.app

@@ -1,0 +1,28 @@
+namespace koe_monitor;
+
+// A zero return from a failed foreign call must never pass dry audio through.
+@export("koe_monitor_prepare")
+pub fn prepare(mut p: dsp.Processor) -> u32 {
+    p = dsp.Processor.new()
+    1u32
+}
+
+// A regular FFI entry installs a per-thread trap frame on first use.
+// The host calls this typed callback only with a private, prepared processor.
+// This bare entry has no runtime trap recovery. Validate before calling DSP.
+@c_fn("koe_monitor_render", signal_safe: true)
+fn render(mut p: dsp.Processor, mix: u64, frames: u64) -> u32 {
+    if frames == 0 || frames > 256 { return 0u32 }
+    p.render(mix, frames)
+    1u32
+}
+
+extern service Audio {
+    @c_symbol("koe_monitor_render")
+    fn cb() -> std.ffi.CFn<fn(mut dsp.Processor, u64, u64) -> u32>
+}
+
+@export("koe_monitor_callback")
+pub fn callback() -> std.ffi.CFn<fn(mut dsp.Processor, u64, u64) -> u32> needs { Audio } {
+    Audio.cb()
+}

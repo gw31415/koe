@@ -1,1 +1,1 @@
-Workspace { members: ["dsp", "cli", "cli/measure", "driver", "monitor"] }
+Workspace { members: ["dsp", "cli", "cli/measure", "driver", "plugin"] }

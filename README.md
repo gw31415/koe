@@ -119,13 +119,13 @@ AudioRouter は起動時や機器の再接続時に、利用できる低遅延�
 
 ドライバーは HAL の `ac01` プロパティで制御元の PID、セッション ID、連番を照合し、更新が 5 秒途絶えたら無音にする。直接読み出しの要求には `dmon`（DM02）を使う。音声は Core Audio の入力経由で渡し、プロパティには音声を含めない。
 
-### AudioNode 1.0 との互換性
+### Inline 用の CLAP プラグイン
 
-最新版の AudioRouter は署名済みの `AudioNodeProvider` と `AudioNode.dylib` を優先する。旧版向けに `AudioMonitorProvider` と `AudioMonitor.dylib` も同梱する。新しいマニフェストの検証に失敗した場合、旧ライブラリへの切り替えは行わない。
+Koe 0.6.0 から、Inline には CLAP 対応版の AudioRouter が必要。旧版と組み合わせると Inline は利用できない。Koe 単体の GUI、CLI、仮想マイクや設定ファイルはそのまま使える。プラグインを別途インストールする必要はない。
 
-両方のライブラリは同じ静的ライブラリと変換処理を使う。Effect の ID は `Koe_UID`、音声は 48 kHz モノラル。各ブロックで `ac01` の 8 バイトを渡す。音声の途切れや設定の解除時には履歴を消去する。AudioRouter は準備時に取得した遅延分の初期出力を抑える。HAL の `dmon` とは独立している。
+`Koe.app/Contents/PlugIns/Koe.clap` は 48 kHz モノラルの Float32 エフェクト。入出力ポートの ID はともに 0。プラグイン ID とバンドル ID は `dev.amas.koe.clap`。AudioRouter が `ac01` の値を Pitch（ID 1）と Formant（ID 2）のイベントに変換する。両方とも初期値は 0、範囲は ±12 半音。ブロック内の指定時刻で値を変更し、256 フレームを超える音声はその場で分割する。DSP が申告する遅延は 88 フレーム。無効なパラメーターや非有限の入力を検出した場合は出力を無音にして履歴を消去し、エラーを返す。
 
-`app/build.sh` は両ライブラリを署名してから、それぞれの SHA-256 を Info.plist に記録する。[AudioRouter の C ヘッダー](https://github.com/gw31415/audiorouter/blob/main/protocol/include/AudioNode.h) は `monitor/sdk/` に同梱しているため、別のリポジトリは不要。更新時は仕様とヘッダーを照合し、下記の互換性試験を実行する。
+`app/build.sh` はプラグインに Developer ID で署名し、実行ファイルの SHA-256 をアプリの Info.plist の `CLAPProvider.LibrarySHA256` に保存する。署名の Team ID は `P5X9736J6B`。[CLAP 1.2.11](https://github.com/free-audio/clap/tree/e0657772aac32bb40ab383d9bc2e342ee77aab6a/include/clap) の使用ヘッダーと MIT ライセンスを `plugin/sdk/` に同梱している。
 
 ## 試験
 
@@ -134,5 +134,8 @@ AudioRouter は起動時や機器の再接続時に、利用できる低遅延�
 (cd cli && blood test . --release)
 app/tests/run.sh
 driver/build.sh && driver/tests/run.sh
-app/build.sh && monitor/tests/run.sh
+app/build.sh  # 署名後に plugin/tests/run.sh も実行する
+KOE_TEST_APP="$PWD/app/build/Koe.app" app/tests/run.sh
 ```
+
+`plugin/tests/run.sh` は実機の音声設定を変更せずに、配布用アプリ内のプラグインとドライバーを読み込み、変換結果、遅延、初回と連続処理のメモリ確保を検査する。保存済みの旧版 PCM があるときは `KOE_FIXTURE=/path/to/golden.bin plugin/tests/run.sh` で追加比較できる。形式は `plugin/tests/test.c` の `replay` を参照。

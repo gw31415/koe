@@ -7,11 +7,11 @@
 <key>CFBundleIconFile</key><string>Koe</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDevelopmentRegion</key><string>en</string>
-<key>CFBundleShortVersionString</key><string>0.5.1</string>
-<key>CFBundleVersion</key><string>17</string>
-<key>AudioMonitorProvider</key>
+<key>CFBundleShortVersionString</key><string>0.6.0</string>
+<key>CFBundleVersion</key><string>18</string>
+<key>CLAPProvider</key>
 <dict>
-    <key>ABIVersion</key><integer>1</integer>
+    <key>PluginID</key><string>dev.amas.koe.clap</string>
     <key>DeviceUID</key><string>Koe_UID</string>
     <key>DriverBundleID</key><string>dev.amas.koe.driver</string>
     <key>ParameterSelector</key><string>ac01</string>

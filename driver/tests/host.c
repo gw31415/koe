@@ -876,47 +876,35 @@ static int load(const char *path) {
     return 1;
 }
 
-typedef void (*MonitorProcess)(void *, float *, uint32_t, const uint8_t *, uint32_t);
+#include "../../plugin/tests/host.h"
+
 typedef struct {
-    MonitorProcess process;
-    void *ctx;
+    const clap_plugin_t *plugin;
     int first, steady;
-} MonitorProbe;
+} PluginProbe;
 
 static void *provider_thread(void *arg) {
-    MonitorProbe *probe = arg;
-    float audio[15] = {0}, params[2] = {0};
+    PluginProbe *probe = arg;
+    float audio[15] = {0};
+    Events changes = pair_events(0, 1.5);
     allocations = 0;
     counted_thread = pthread_self();
-    probe->process(probe->ctx, audio, 15, (const uint8_t *)params, 8);
+    assert(run_block(probe->plugin, audio, audio, 15, changes) == CLAP_PROCESS_CONTINUE);
     probe->first = atomic_exchange(&allocations, 0);
     for (int i = 0; i < 10000; i++)
-        probe->process(probe->ctx, audio, 15, (const uint8_t *)params, 8);
+        assert(run_block(probe->plugin, audio, audio, 15, changes) == CLAP_PROCESS_CONTINUE);
     counted_thread = NULL;
     probe->steady = allocations;
     return NULL;
 }
 
-// Compare independently loaded processors against real HAL WriteMix calls.
-// This path never opens an audio device or changes the user's controller.
+// In-process HAL WriteMix calls, without an audio device or a live controller.
 static void test_provider(const char *path) {
-    void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!lib) { CHECK(0, "dlopen: %s", dlerror()); return; }
-    uint32_t (*abi)(void) = dlsym(lib, "audio_monitor_abi");
-    void *(*create)(uint32_t,uint32_t,uint32_t) = dlsym(lib, "audio_monitor_create");
-    uint32_t (*latency)(void *) = dlsym(lib, "audio_monitor_latency_frames");
-    MonitorProcess process = dlsym(lib, "audio_monitor_process");
-    void (*destroy)(void *) = dlsym(lib, "audio_monitor_destroy");
-    if (!abi || !create || !latency || !process || !destroy) { CHECK(0, "missing monitor export"); return; }
-    CHECK(abi() == 1 && !create(44100,1,15) && !create(48000,2,15) &&
-          !create(48000,1,0), "monitor ABI and formats");
-    void *ctx = create(48000,1,480);
-    void *fresh = create(48000,1,480);
-    if (!ctx || !fresh) { CHECK(0, "create monitor instances"); return; }
-    CHECK(latency(ctx) == 88, "monitor declares actual delay");
+    TestHost host = open_plugin(path);
+    const clap_plugin_t *ctx = instance(host);
+    const clap_plugin_t *fresh = instance(host);
     CHECK(!D->StartIO(drv, DEV, 1), "start reference driver");
     float params[2] = {0}, audio[481], reference[481];
-    uint8_t unaligned[9];
     long long t = 0;
     malloc_logger = count_alloc;
     allocations = 0;
@@ -925,16 +913,15 @@ static void test_provider(const char *path) {
         if (i == 500) params[1] = 1.5;
         if (i == 2500) params[0] = -3;
         if (!(i % 100)) CHECK(!mix(params[0],params[1],1), "settings");
-        memcpy(unaligned + 1, params, 8);
         for (uint32_t j = 0; j < n; j++)
             audio[j] = 0.2 * sin(2 * M_PI * 127 * (t+j)/48000.0);
         memcpy(reference, audio, n * sizeof(float));
         audio[n] = 42;
         CHECK(!io(WRITE,t,n,reference), "write driver");
         if (i) counted_thread = pthread_self();
-        process(ctx, audio, n, unaligned + 1, 8);
+        assert(run_block(ctx, audio, audio, n, pair_events(params[0], params[1])) == CLAP_PROCESS_CONTINUE);
         counted_thread = NULL;
-        CHECK(!memcmp(audio,reference,n*sizeof(float)) && audio[n] == 42, "monitor mismatch %d", i);
+        CHECK(!memcmp(audio,reference,n*sizeof(float)) && audio[n] == 42, "CLAP mismatch %d", i);
         if (i < 500) for (uint32_t j = 0; j < n; j++) {
             double expected = t+j < 88 ? 0 : 0.2 * sin(2*M_PI*127*(t+j-88)/48000.0);
             CHECK(fabs(audio[j]-expected) < 1e-5, "neutral delay at %lld", t+j);
@@ -942,34 +929,20 @@ static void test_provider(const char *path) {
         t += n;
     }
     malloc_logger = NULL;
-    CHECK(!allocations, "monitor callback allocations: %d", allocations);
+    CHECK(!allocations, "CLAP callback allocations: %d", allocations);
     CHECK(!D->StopIO(drv,DEV,1) && !mix(0,0,0), "stop reference driver");
-    const float malformed[] = {NAN, INFINITY, 12.1f};
-    for (int k = 0; k < 6; k++) {
-        uint32_t n = k == 5 ? 481 : 480;
-        if (k < 3) params[0] = malformed[k];
-        else params[0] = 0;
-        for (uint32_t j = 0; j < n; j++) audio[j] = 0.125;
-        process(ctx, audio, n, k == 3 ? NULL : (const uint8_t *)params,
-                k == 3 ? 0 : k == 4 ? 7 : 8);
-        for (uint32_t j = 0; j < n; j++) CHECK(audio[j] == 0, "must silence invalid state");
-    }
-    for (int i = 0; i < 480; i++) audio[i] = reference[i] = 0.125;
-    process(ctx, audio, 480, (const uint8_t *)params, 8);
-    process(fresh, reference, 480, (const uint8_t *)params, 8);
-    CHECK(!memcmp(audio,reference,480*sizeof(float)), "disabled processor retains samples");
     pthread_t thread;
-    MonitorProbe probe = { .process = process, .ctx = fresh };
+    PluginProbe probe = { .plugin = fresh };
     malloc_logger = count_alloc;
     int created = pthread_create(&thread, NULL, provider_thread, &probe);
     if (!created) pthread_join(thread, NULL);
     malloc_logger = NULL;
-    printf("  monitor allocations: first callback on a new thread %d, next 10000 callbacks %d\n",
+    printf("  CLAP allocations: first callback on a new thread %d, next 10000 callbacks %d\n",
            probe.first, probe.steady);
-    CHECK(!created && !probe.steady, "steady-state allocations on a new thread");
-    destroy(ctx);
-    destroy(fresh);
-    dlclose(lib);
+    CHECK(!created && !probe.first && !probe.steady, "CLAP allocations on a new thread");
+    release_instance(ctx);
+    release_instance(fresh);
+    close_plugin(host);
 }
 
 // lldb は開発者権限の確認ダイアログで止まることがあるので、落ちた場所は自分で出す。
@@ -994,7 +967,7 @@ int main(int argc, char **argv) {
     const char *mode = argc > 2 ? argv[2] : "all";
     uid_qualifier = CFSTR("Koe_UID");
     if (!load(path)) return 2;
-    if (!strcmp(mode, "monitor") && argc == 4) { test_provider(argv[3]); }
+    if (!strcmp(mode, "clap") && argc == 4) { test_provider(argv[3]); }
     else if (!strcmp(mode, "expiry")) {
         CHECK(!mix(1,1,1), "acquire");
         sleep(6);

@@ -1,0 +1,25 @@
+name: Koe CLAP
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Blood 0.0.23
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz
+          echo 'f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355  blood.tar.gz' | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf blood.tar.gz -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+      - name: Build and exercise the bundle without signing credentials
+        run: |
+          plugin/build.sh
+          bin="$PWD/plugin/build/Koe.clap/Contents/MacOS/Koe"
+          test "$(nm -gjU "$bin")" = _clap_entry
+          xcrun clang -std=c11 -Wall -Wextra -Werror -O2 plugin/tests/test.c -o "$RUNNER_TEMP/test"
+          "$RUNNER_TEMP/test" "$bin"
