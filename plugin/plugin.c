@@ -14,7 +14,14 @@ typedef struct {
     bool initialized, active, running;
     uint32_t min_frames, max_frames;
     // get_value can run on the main thread while process owns the DSP.
+#ifdef KOE_EXTERNAL
+    const clap_host_t *host;
+    _Atomic uint64_t published, slots[4];
+    uint64_t audio_word;
+    uint32_t quiet;
+#else
     _Atomic uint64_t mix;
+#endif
     dsp_Processor initial, current;
 } Koe;
 
@@ -33,6 +40,9 @@ static void destroy(const clap_plugin_t *p) { free(state(p)); }
 static void reset(const clap_plugin_t *p) {
     Koe *k = state(p);
     k->current = k->initial;
+#ifdef KOE_EXTERNAL
+    k->quiet = 0;
+#endif
 }
 
 static bool activate(const clap_plugin_t *p, double rate, uint32_t min, uint32_t max) {
@@ -54,7 +64,7 @@ static bool start(const clap_plugin_t *p) {
 }
 
 static void stop(const clap_plugin_t *p) { state(p)->running = false; }
-static void deactivate(const clap_plugin_t *p) { state(p)->active = false; }
+static void deactivate(const clap_plugin_t *p) { stop(p); state(p)->active = false; }
 static uint32_t latency(const clap_plugin_t *p) { return state(p)->initial.changer.core.delay; }
 
 static uint32_t port_count(const clap_plugin_t *p, bool input) {
@@ -79,6 +89,14 @@ static bool valid(clap_id id, double value) {
     return valid_id(id) && isfinite(value) && fabs(value) <= 12;
 }
 
+#ifdef KOE_EXTERNAL
+#include "external.h"
+#else
+static uint64_t read_mix(Koe *k) {
+    return atomic_load_explicit(&k->mix, memory_order_relaxed);
+}
+#endif
+
 static bool param_info(const clap_plugin_t *p, uint32_t index, clap_param_info_t *info) {
     if (index >= param_count(p) || !info) return false;
     *info = (clap_param_info_t){
@@ -91,7 +109,7 @@ static bool param_info(const clap_plugin_t *p, uint32_t index, clap_param_info_t
 
 static bool get_value(const clap_plugin_t *p, clap_id id, double *out) {
     if (!valid_id(id) || !out) return false;
-    uint64_t mix = atomic_load_explicit(&state(p)->mix, memory_order_relaxed);
+    uint64_t mix = read_mix(state(p));
     float values[2];
     memcpy(values, &mix, sizeof mix);
     *out = values[id - 1];
@@ -120,10 +138,23 @@ static bool render(Koe *k, uint64_t mix, const float *in, float *out, uint32_t p
     while (pos < end) {
         uint32_t n = end - pos;
         if (n > capacity) n = capacity;
+#ifdef KOE_EXTERNAL
+        // Bound IIR decay independently of the host's block partitioning.
+        for (uint32_t i = 0; i < n; i++) {
+            if (in[pos + i] != 0) k->quiet = 0;
+            else if (++k->quiet == TAIL) {
+                n = i + 1;
+                break;
+            }
+        }
+#endif
         memcpy(k->current.scratch, in + pos, n * sizeof(float));
         if (!k->render_audio(&k->current, mix, n)) return false;
         memcpy(out + pos, k->current.scratch, n * sizeof(float));
         pos += n;
+#ifdef KOE_EXTERNAL
+        if (k->quiet == TAIL) reset(&k->plugin);
+#endif
     }
     return true;
 }
@@ -133,7 +164,13 @@ static bool render(Koe *k, uint64_t mix, const float *in, float *out, uint32_t p
 static bool apply(Koe *k, const clap_input_events_t *events,
                   const float *in, float *out, uint32_t frames) {
     if (!events || !events->size || !events->get) return false;
-    uint64_t mix = atomic_load_explicit(&k->mix, memory_order_relaxed);
+#ifdef KOE_EXTERNAL
+    uint64_t word, mix;
+    if (!snapshot(k, &word, &mix) || (word & FAULT)) goto silence;
+    if (word != k->audio_word) reset(&k->plugin);
+#else
+    uint64_t mix = read_mix(k);
+#endif
     uint32_t pos = 0, count = events->size(events);
     for (uint32_t i = 0; i < count; ++i) {
         const clap_event_header_t *h = events->get(events, i);
@@ -151,8 +188,18 @@ static bool apply(Koe *k, const clap_input_events_t *events,
         memcpy((char *)&mix + (e->param_id - 1) * sizeof value, &value, sizeof value);
     }
     if (!render(k, mix, in, out, pos, frames)) return false;
+#ifdef KOE_EXTERNAL
+    if (count && !commit_audio(k, &word, mix)) goto silence;
+    k->audio_word = word;
+    if (word == atomic_load(&k->published)) return true;
+silence:
+    if (frames) memset(out, 0, frames * sizeof(float));
+    reset(&k->plugin);
+    return true;
+#else
     if (count) atomic_store_explicit(&k->mix, mix, memory_order_relaxed);
     return true;
+#endif
 }
 
 static void flush(const clap_plugin_t *p, const clap_input_events_t *events,
@@ -180,6 +227,9 @@ static clap_process_status process(const clap_plugin_t *p, const clap_process_t 
         if (!(fabsf(in[i]) <= 1024.0f)) goto error;
     if (!apply(k, b->in_events, in, out, n)) goto error;
     for (uint32_t i = 0; i < n; ++i) if (!isfinite(out[i])) goto error;
+#ifdef KOE_EXTERNAL
+    if (k->audio_word != atomic_load(&k->published)) memset(out, 0, n * sizeof(float));
+#endif
     return CLAP_PROCESS_CONTINUE;
 error:
     // Never index beyond the negotiated buffer capacity on a bogus size.
@@ -194,6 +244,12 @@ static const void *extension(const clap_plugin_t *p, const char *id) {
     static const clap_plugin_params_t params = {param_count, param_info, get_value, to_text, from_text, flush};
     static const clap_plugin_latency_t delay = {latency};
     if (!id) return NULL;
+#ifdef KOE_EXTERNAL
+    static const clap_plugin_state_t saved = {save_state, load_state};
+    static const clap_plugin_tail_t tail = {tail_frames};
+    if (!strcmp(id, CLAP_EXT_STATE)) return &saved;
+    if (!strcmp(id, CLAP_EXT_TAIL)) return &tail;
+#endif
     if (!strcmp(id, CLAP_EXT_AUDIO_PORTS)) return &ports;
     if (!strcmp(id, CLAP_EXT_PARAMS)) return &params;
     if (!strcmp(id, CLAP_EXT_LATENCY)) return &delay;
@@ -205,7 +261,11 @@ static uint32_t count(const clap_plugin_factory_t *factory) { (void)factory; ret
 
 static const clap_plugin_descriptor_t *descriptor(const clap_plugin_factory_t *factory, uint32_t i) {
     (void)factory;
-    static const char *const features[] = {CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FEATURE_MONO, NULL};
+    static const char *const features[] = {CLAP_PLUGIN_FEATURE_AUDIO_EFFECT,
+#ifdef KOE_EXTERNAL
+        CLAP_PLUGIN_FEATURE_PITCH_SHIFTER,
+#endif
+        CLAP_PLUGIN_FEATURE_MONO, NULL};
     static const clap_plugin_descriptor_t desc = {
         .clap_version = CLAP_VERSION_INIT, .id = KOE_ID, .name = "Koe",
         .vendor = "amas", .version = KOE_VERSION, .features = features
@@ -219,7 +279,13 @@ static const clap_plugin_t *create(const clap_plugin_factory_t *factory, const c
         return NULL;
     Koe *k = calloc(1, sizeof *k);
     if (!k) return NULL;
+#ifdef KOE_EXTERNAL
+    k->host = host;
+    atomic_init(&k->published, 0);
+    for (unsigned i = 0; i < 4; i++) atomic_init(&k->slots[i], 0);
+#else
     atomic_init(&k->mix, 0);
+#endif
     k->plugin = (clap_plugin_t){
         .desc = descriptor(factory, 0), .plugin_data = k, .init = init, .destroy = destroy,
         .activate = activate, .deactivate = deactivate, .start_processing = start,

@@ -23,3 +23,7 @@ jobs:
           test "$(nm -gjU "$bin")" = _clap_entry
           xcrun clang -std=c11 -Wall -Wextra -Werror -O2 plugin/tests/test.c -o "$RUNNER_TEMP/test"
           "$RUNNER_TEMP/test" "$bin"
+      - name: Verify pinned CLAP SDK and standalone DAW target
+        run: |
+          plugin/build-external.sh
+          plugin/tests/external.sh

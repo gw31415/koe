@@ -134,6 +134,22 @@ Koe 0.6.0 から、Inline には CLAP 対応版の AudioRouter が必要。旧�
 
 `app/build.sh` はプラグインに Developer ID で署名し、実行ファイルの SHA-256 をアプリの Info.plist の `CLAPProvider.LibrarySHA256` に保存する。署名の Team ID は `P5X9736J6B`。[CLAP 1.2.11](https://github.com/free-audio/clap/tree/e0657772aac32bb40ab383d9bc2e342ee77aab6a/include/clap) の使用ヘッダーと MIT ライセンスを `plugin/sdk/` に同梱している。
 
+### 外部 CLAP（48 kHz モノラル）
+
+Apple Silicon、macOS 15 以降。48 kHz、モノラルの Float32 を扱うホストで、標準のパラメーター画面から Pitch と Formant を各 ±12 半音で変更できる。Koe.app、仮想マイク、AudioRouter は不要。外部版の ID は `dev.amas.koe.external`。内蔵版を手動で読み込んだプロジェクトには内蔵版が引き続き必要。
+
+```sh
+plugin/build.sh           # 比較試験のための内蔵版
+plugin/build-external.sh  # plugin/build/external/Koe.clap のみを生成
+plugin/tests/external.sh  # 両バンドルを独立ホストで比較
+```
+
+外部版だけなら 2 行目のみでビルドできる。既定はアドホック署名。配布候補は `KOE_SIGN_IDENTITY` に Developer ID Application を指定してビルドし、公証を行う。独立ホストで試験済み。実 DAW ごとの互換性は未確認。ヘッダーとライセンスはビルド時に `plugin/sdk.sha256` と照合する。
+
+- リアルタイムと書き出しには同じ DSP を使うため、CLAP SDK の指針に従い `clap.render` は公開しない。固定遅延は 88 フレーム。ゼロ入力が 48,000 フレーム続いた時点で履歴を消し、この上限を `clap.tail` に申告する。
+- 状態は個体ごとの Pitch と Formant の組。schema 1 はマジック `KOES`、版とペイロード長（各 UInt32）、NUL 終端の固定 ID、Float32 2 個、先行部分の CRC32 の順でリトルエンディアン。復元失敗時は正常に復元するか新しい個体を作るまで無音。DAW 独自のバイパスは原音を通す場合がある。
+- 導入・更新前にプロジェクトと対応する旧バンドルを退避し、DAW を終了する。標準のユーザー探索先は `~/Library/Audio/Plug-Ins/CLAP/`。同名や同 ID の別コピーは上書きしない。再走査でロード元と版を確認し、復元できない場合は旧プロジェクトと旧バンドルを組で戻す。
+
 ## 試験
 
 ```sh

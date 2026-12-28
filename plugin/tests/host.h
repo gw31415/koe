@@ -19,7 +19,7 @@ static const void *no_extension(const clap_host_t *h, const char *id) {
 
 static void noop(const clap_host_t *h) { (void)h; }
 
-static TestHost open_plugin(const char *path) {
+static TestHost open_id(const char *path, const char *id) {
     void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!lib) fprintf(stderr, "%s\n", dlerror());
     assert(lib);
@@ -27,9 +27,11 @@ static TestHost open_plugin(const char *path) {
     assert(entry && entry->clap_version.major == 1 && entry->init(path));
     const clap_plugin_factory_t *f = entry->get_factory(CLAP_PLUGIN_FACTORY_ID);
     assert(f && f->get_plugin_count(f) == 1 && !f->get_plugin_descriptor(f, 1));
-    assert(!strcmp(f->get_plugin_descriptor(f, 0)->id, KOE_ID));
+    assert(!strcmp(f->get_plugin_descriptor(f, 0)->id, id));
     return (TestHost){lib, entry, f};
 }
+
+static TestHost open_plugin(const char *path) { return open_id(path, KOE_ID); }
 
 static const clap_plugin_t *instance(TestHost h) {
     static const clap_host_t host = {
@@ -38,8 +40,9 @@ static const clap_plugin_t *instance(TestHost h) {
         .request_restart = noop
     };
     const clap_plugin_factory_t *f = h.factory;
+    const char *id = f->get_plugin_descriptor(f, 0)->id;
     assert(!f->create_plugin(f, &host, "wrong"));
-    const clap_plugin_t *p = f->create_plugin(f, &host, KOE_ID);
+    const clap_plugin_t *p = f->create_plugin(f, &host, id);
     assert(p && p->init(p));
     assert(!p->activate(p, 44100, 1, 480) && !p->activate(p, 48000, 0, 480));
     assert(!p->activate(p, 48000, 15, 14) && p->activate(p, 48000, 1, 480));
