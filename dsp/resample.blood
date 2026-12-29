@@ -32,7 +32,6 @@ pub fn Band.new(step: f64) -> Band {
     Band { cutoff: cutoff.to_f32(), radius: std.f64.ceil(10.0 / cutoff).to_u32() }
 }
 
-@inline(always)
 @overflow(wrap)
 pub fn Kernel.read(k: Kernel, ring: [f32], at: f64, band: Band) -> f32 {
     if !(at >= 0.0) { return 0.0 }
@@ -42,6 +41,41 @@ pub fn Kernel.read(k: Kernel, ring: [f32], at: f64, band: Band) -> f32 {
     let radius = band.radius.to_u64()
     let first = i + RING + 1 - radius
     let center = (radius - 1).to_f64() + frac
+    // 全帯域の窓は左右それぞれで補間率が一定。中心が丸めで端点に
+    // 達したときは、表の端を除外できる通常の処理に任せる。
+    if band.cutoff == 1.0 && radius == 10 && center > 9.0 && center < 10.0 {
+        return k.full_band(ring, first, center)
+    }
+    k.window(ring, first, center, band)
+}
+
+@overflow(wrap)
+priv fn Kernel.full_band(k: Kernel, ring: [f32], first: u64, center: f64) -> f32 {
+    // 丸め後の中心からの距離を使う。各側の表の添字は 256 ずつ
+    // 変わるが、小数部は変わらない。加算順は通常の処理と同じ。
+    let left = (center - 9.0) * 256.0
+    let right = (10.0 - center) * 256.0
+    let li = left.to_u64()
+    let ri = right.to_u64()
+    let lt = (left - li.to_f64()).to_f32()
+    let rt = (right - ri.to_f64()).to_f32()
+    let total: f32 = 0.0
+    for j in 0u64..10 {
+        let index = (9 - j) * 256 + li
+        let weight = k.table[index] + lt * (k.table[index + 1] - k.table[index])
+        total += ring[(first + j) & MASK] * weight
+    }
+    for j in 0u64..10 {
+        let index = j * 256 + ri
+        let weight = k.table[index] + rt * (k.table[index + 1] - k.table[index])
+        total += ring[(first + 10 + j) & MASK] * weight
+    }
+    total
+}
+
+@overflow(wrap)
+priv fn Kernel.window(k: Kernel, ring: [f32], first: u64, center: f64, band: Band) -> f32 {
+    let radius = band.radius.to_u64()
     let step = 256.0 * band.cutoff.to_f64()
     let sum: f32 = 0.0
     for pair in 0..radius {
@@ -62,4 +96,20 @@ pub fn Kernel.read(k: Kernel, ring: [f32], at: f64, band: Band) -> f32 {
         }
     }
     sum * band.cutoff
+}
+
+test "全帯域の補間は表の境界とリングの折り返しでも通常の畳み込みに一致する" {
+    let kernel = Kernel.new()
+    let ring: [f32; 16384] = [0.0; 16384]
+    for i in 0u64..RING {
+        ring[i] = ((i * 373) % 211).to_f32() / 211.0 - 0.5
+    }
+    let band = Band.new(1.0)
+    for j in 1u64..8192 {
+        let at = (j * 11 % (RING * 2)).to_f64() + j.to_f64() / 8192.0
+        let i = at.to_u64()
+        let center = 9.0 + (at - i.to_f64())
+        let expected = kernel.window(ring, i + RING - 9, center, band)
+        assert kernel.read(ring, at, band) == expected
+    }
 }
