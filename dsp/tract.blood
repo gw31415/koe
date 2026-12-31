@@ -13,7 +13,7 @@ pub struct VocalTract {
     priv pos: u64
     priv tick: u64
     priv window: [f32; 1024]
-    priv cosine: [f32; 1024]
+    pub cosine: [f32; 1024]
     priv wide: [f32; 10]
     priv smooth: [f32; 10]
     priv last: [f32; 90]
@@ -115,21 +115,21 @@ pub fn fft(mut re: [f32], mut im: [f32], cosine: [f32], inverse: bool) {
     let offset: u64 = if inverse { 768 } else { 256 }
     while half < n {
         let step = 512 / half
-        let start: u64 = 0
-        while start < n {
-            for k in 0..half {
-                let a = start + k
+        // 同じ回転係数を使う蝶演算をまとめる。
+        for k in 0..half {
+            let c = cosine[k * step]
+            let s = cosine[(k * step + offset) & 1023]
+            let a = k
+            while a < n {
                 let b = a + half
-                let c = cosine[k * step]
-                let s = cosine[(k * step + offset) & 1023]
                 let x = re[b] * c - im[b] * s
                 let y = re[b] * s + im[b] * c
                 re[b] = re[a] - x
                 im[b] = im[a] - y
                 re[a] += x
                 im[a] += y
+                a += 2 * half
             }
-            start += 2 * half
         }
         half *= 2
     }
@@ -531,14 +531,16 @@ pub fn VocalTract.mix(mut v: VocalTract, x: f32, ahead: f32, model: f32, ratio: 
     }
     v.tick = (v.tick + 1) % TRACT_HOP
     // 独立な積和を並べ、256 回の浮動小数点加算の依存を分割する。
-    let sum: [f32; 4] = [0.0; 4]
+    let acc = std.simd.f32x4.splat(0.0)
     for k in 0..TRACT_TAPS / 4 {
-        for lane in 0..4 {
-            let i = 4 * k + lane
-            v.taps[i] += v.delta[i]
-            sum[lane] += v.history[(v.pos + 1023 - i) & 1023] * v.taps[i]
-        }
+        let i = 4 * k
+        let taps = std.simd.f32x4.load_slice(v.taps,i) + std.simd.f32x4.load_slice(v.delta,i)
+        std.simd.f32x4.store_slice(taps,mut v.taps,i)
+        let j = v.pos + 1023 - i
+        let samples = std.simd.f32x4.from_array([v.history[j&1023],v.history[(j-1)&1023],v.history[(j-2)&1023],v.history[(j-3)&1023]])
+        acc += samples*taps
     }
+    let sum = std.simd.f32x4.to_array(acc)
     // 破裂音に直前の母音用のフィルターをかけない。有声に移るときは
     // 判定の切り替わりをそのまま出力に反映せず徐々に戻す。
     let active = if ana.voiced { std.f32.clamp((ana.periodicity - 0.53) * 3.8, 0.0, 1.0) } else { 0.0 }

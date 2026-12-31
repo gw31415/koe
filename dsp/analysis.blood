@@ -1,6 +1,9 @@
 namespace dsp
 
-const DEC_MASK: u64 = 4095
+// 96 kHzでも追跡は 3 周期 + 探索幅 + 比較窓以内。入力待ち用の ring とは別に持つ。
+const HP_MASK: u64 = 8191
+// 間引き後は最大 18 kHz 未満。最長の相関窓 2 × 278 標本を保持する。
+const DEC_MASK: u64 = 1023
 const MARKS: u64 = 64
 const MARK_MASK: u64 = 63
 // ここから下の長さは 48kHz のサンプル数。`Analysis.new` で入力の標本化周波数に合わせる。
@@ -44,8 +47,8 @@ pub struct Analysis {
     pub mark_count: u64
     priv chain_start: u64
     priv marks: [f64; 64]
-    priv hp: [f32; 16384]
-    priv dec: [f32; 4096]
+    priv hp: [f32; 8192]
+    priv dec: [f32; 2048]
     priv score: [f32; 384]
     priv pole: f32
     priv x1: f32
@@ -80,8 +83,8 @@ pub fn Analysis.new(rate: f64, look: u64) -> Analysis {
         mark_count: 0,
         chain_start: 0,
         marks: [0.0; 64],
-        hp: [0.0; 16384],
-        dec: [0.0; 4096],
+        hp: [0.0; 8192],
+        dec: [0.0; 2048],
         score: [0.0; 384],
         pole: std.f64.pow(0.995, 1.0 / rate).to_f32(),
         x1: 0.0,
@@ -120,11 +123,15 @@ pub fn Analysis.step(mut a: Analysis, ring: [f32]) {
     let y = x - a.x1 + a.pole * a.y1
     a.x1 = x
     a.y1 = if y.abs() < 1.0e-20 { 0.0 } else { y }
-    a.hp[i & MASK] = a.y1
+    a.hp[i & HP_MASK] = a.y1
     if a.next % a.stride == 0 {
         let sum: f32 = 0.0
-        for j in 0..a.stride { sum += a.hp[(i - j) & MASK] }
-        a.dec[(i / a.stride) & DEC_MASK] = sum / a.stride.to_f32()
+        for j in 0..a.stride { sum += a.hp[(i - j) & HP_MASK] }
+        // 鏡像を同時に更新し、全ラグの SIMD 読み出しを連続にする。
+        let at = (i / a.stride) & DEC_MASK
+        let sample = sum / a.stride.to_f32()
+        a.dec[at] = sample
+        a.dec[at + 1024] = sample
     }
     if i % a.hop == a.hop - 1 {
         a.estimate(i)
@@ -137,7 +144,7 @@ pub fn Analysis.step(mut a: Analysis, ring: [f32]) {
 priv fn Analysis.estimate(mut a: Analysis, i: u64) {
     let window = a.min_window
     if i < 2 * window { return }
-    let level = energy(a.hp, i + 1 - window, window, MASK) / window.to_f32()
+    let level = energy(a.hp, i + 1 - window, window, HP_MASK) / window.to_f32()
     if level < 4.0e-6 {
         a.periodicity = 0.0
         a.voiced = false
@@ -192,9 +199,10 @@ priv fn Analysis.estimate(mut a: Analysis, i: u64) {
 priv fn Analysis.coarse(mut a: Analysis, k: u64) -> u64 {
     let best: f32 = 0.0
     let first = a.min_lag
+    let end = 1024 + ((k + 1) & DEC_MASK)
     for lag in first - 1..=a.max_lag + 1 {
         let w = std.num.max(lag, a.dec_min_window)
-        let r = if k + 1 >= w + lag { ncc(a.dec, k + 1 - w, lag, w, DEC_MASK) } else { 0.0 }
+        let r = if k + 1 >= w + lag { ncc(a.dec, end - w, lag, w, 2047) } else { 0.0 }
         a.score[lag] = r
     }
     // 8ms に 4 周期以上入る高音では、間引き後の半サンプルのずれだけで
@@ -254,7 +262,7 @@ priv fn Analysis.short_score(a: Analysis, lag: u64) -> f32 {
     let from = a.next - a.min_window
     let best: f32 = 0.0
     for d in std.num.max(a.min_period, center - radius)..=center + radius {
-        best = std.f32.max(best, ncc(a.hp, from, d, a.min_window, MASK))
+        best = std.f32.max(best, ncc(a.hp, from, d, a.min_window, HP_MASK))
     }
     best
 }
@@ -269,7 +277,7 @@ priv fn Analysis.refine(a: Analysis, i: u64, center: u64) -> (f32, f32) {
     for lag in lo..=hi {
         let w = std.num.max(lag, a.min_window)
         if i + 1 < w + lag { continue }
-        let r = ncc(a.hp, i + 1 - w, lag, w, MASK)
+        let r = ncc(a.hp, i + 1 - w, lag, w, HP_MASK)
         if r > best {
             best = r
             at = lag
@@ -277,8 +285,8 @@ priv fn Analysis.refine(a: Analysis, i: u64, center: u64) -> (f32, f32) {
     }
     let w = std.num.max(at, a.min_window)
     if i + 1 < w + at + 1 { return (at.to_f32(), best) }
-    let l = ncc(a.hp, i + 1 - w, at - 1, w, MASK)
-    let r = ncc(a.hp, i + 1 - w, at + 1, w, MASK)
+    let l = ncc(a.hp, i + 1 - w, at - 1, w, HP_MASK)
+    let r = ncc(a.hp, i + 1 - w, at + 1, w, HP_MASK)
     let den = l - 2.0 * best + r
     let frac = if den < -1.0e-9 { std.f32.clamp(0.5 * (l - r) / den, -0.5, 0.5) } else { 0.0 }
     (at.to_f32() + frac, best)
@@ -358,7 +366,7 @@ priv fn Analysis.onset_peak(a: Analysis, lo: u64, hi: u64) -> u64 {
 }
 
 priv fn slope2(x: [f32], i: u64) -> f32 {
-    let d = x[i & MASK] - x[(i - 1) & MASK]
+    let d = x[i & HP_MASK] - x[(i - 1) & HP_MASK]
     d * d
 }
 
@@ -424,5 +432,5 @@ priv fn ncc(x: [f32], from: u64, lag: u64, len: u64, mask: u64) -> f32 {
 }
 
 priv fn match2(x: [f32], u0: u64, v0: u64, len: u64) -> f32 {
-    correlation(x, u0, v0, len, MASK, false)
+    correlation(x, u0, v0, len, HP_MASK, false)
 }

@@ -3,6 +3,8 @@
 set -eu
 cd "$(dirname "$0")"
 
-nice -n 10 blood build koe.main --release -o build/koe
-(cd measure && nice -n 10 blood build koe.measure.main --release -o build/koe-measure)
+nice -n 10 blood build koe.main --release --opt z --lto full -o build/koe
+if test "${1:-}" != --app; then
+    (cd measure && nice -n 10 blood build koe.measure.main --release -o build/koe-measure)
+fi
 echo "$PWD/build/koe"

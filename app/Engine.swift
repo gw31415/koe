@@ -5,24 +5,24 @@ import Darwin
 // The CLI updates the HAL property and holds the exclusive lock. The GUI only maps
 // the settings and connection status after the CLI has released its startup lock.
 @MainActor @Observable
-final class Engine {
+package final class Engine {
     private(set) var pitch: Float = 0
     private(set) var formant: Float = 0
-    @ObservationIgnored var reportIssue: ((String) -> Void)?
-    var issue: String? {
+    @ObservationIgnored package var reportIssue: ((String) -> Void)?
+    package var issue: String? {
         didSet {
             if let issue, issue != oldValue { reportIssue?(issue) }
         }
     }
-    var needsDriver = false
-    var connected = false
+    package private(set) var needsDriver = false
+    package private(set) var connected = false
     private(set) var routerActive = false
     private(set) var reason: String?
-    var live: Bool { connected && (routerID == nil || routerActive) }
+    package var live: Bool { connected && (routerID == nil || routerActive) }
     private let requestRouter: @Sendable (Router.Request) throws -> Router.Response
     private var process: Process?
-    var ownsRunner: Bool { process?.isRunning == true }
-    var currentValues: [String: Float] { ["pitch": pitch, "formant": formant] }
+    package var ownsRunner: Bool { process?.isRunning == true }
+    package var currentValues: [String: Float] { ["pitch": pitch, "formant": formant] }
     private(set) var remoteStandalone = false
     private var ownerEpoch: String?
     private var fileRevision: String?
@@ -33,19 +33,18 @@ final class Engine {
     static let driver = "/Library/Audio/Plug-Ins/HAL/Koe.driver"
 
     private(set) var routerID: String?
-    private(set) var scene: String?
+    package private(set) var scene: String?
     private(set) var successfulSaves = 0
     var canSave: Bool { routerID == nil }
     var canReload: Bool { !remote || connected }
     private(set) var generation: UInt64?
     private var revision: UInt64?
-    var panelVisible = false
     private var sending = false
     private var changes: [String: Float] = [:]
     private var action: String?
     private var transportEpoch = 0
 
-    init() {
+    package init() {
         requestRouter = { try Router.send($0) }
         // The current processor catalog supersedes any persisted controller
         // choice. Only a native embedded panel initializes routerID.
@@ -58,7 +57,7 @@ final class Engine {
         }
     }
 
-    init(processor: String?, transport: @escaping @Sendable (Router.Request) throws -> Router.Response) {
+    init(processor: String, transport: @escaping @Sendable (Router.Request) throws -> Router.Response) {
         routerID = processor
         requestRouter = transport
     }
@@ -76,16 +75,28 @@ final class Engine {
         requestRouter = { try Router.send($0) }
     }
 
+    private var hasEdits: Bool { !changes.isEmpty || action != nil }
+
+    private func discardEdits() {
+        changes.removeAll()
+        action = nil
+    }
+
+    // Send dial changes first. A queued save/reset must survive a pending set.
+    private func beginRequest(_ op: String) -> Int {
+        changes.removeAll()
+        if op != "set" { action = nil }
+        sending = true
+        return transportEpoch
+    }
+
     private func exchangeStandalone() {
         guard !sending else { return }
         let op = changes.isEmpty ? action ?? "status" : "set"
         let expected = ownerEpoch
         let version = op == "save" || op == "reset" ? fileRevision : nil
         let values = changes
-        changes.removeAll()
-        if op != "set" { action = nil }
-        sending = true
-        let epoch = transportEpoch
+        let epoch = beginRequest(op)
         Task {
             let reply = await Task.detached {
                 try? Router.control(op, epoch: op == "status" ? nil : expected, revision: version, values: values)
@@ -94,8 +105,7 @@ final class Engine {
             sending = false
             guard reply?.ok == true, let state = reply?.data, state.standalone,
                   op == "status" || state.owner_epoch == expected else {
-                changes.removeAll()
-                action = nil
+                discardEdits()
                 connected = false
                 ownerEpoch = nil
                 fileRevision = nil
@@ -106,8 +116,7 @@ final class Engine {
             }
             issue = nil
             if state.owner_epoch != expected || (op == "status" && state.revision != fileRevision) {
-                changes.removeAll()
-                action = nil
+                discardEdits()
             }
             ownerEpoch = state.owner_epoch
             fileRevision = state.revision
@@ -115,7 +124,7 @@ final class Engine {
             if changes["formant"] == nil { formant = state.params["formant"]! }
             connected = true
             if op == "save" { successfulSaves += 1 }
-            if !changes.isEmpty || action != nil { exchangeStandalone() }
+            if hasEdits { exchangeStandalone() }
         }
     }
 
@@ -126,10 +135,7 @@ final class Engine {
         let request = Router.Request(op: "processor." + op, args: .init(
             id: id, selection_generation: op == "get" ? nil : generation,
             set: op == "set" ? changes : nil), if_revision: op == "get" ? nil : revision)
-        changes.removeAll()
-        if op != "set" { action = nil }
-        sending = true
-        let epoch = transportEpoch
+        let epoch = beginRequest(op)
         let send = requestRouter
         Task {
             let response = await Task.detached { try? send(request) }.value
@@ -138,8 +144,7 @@ final class Engine {
             guard let response, response.ok, let data = response.data, data.id == id,
                   let p = data.params["pitch"], let f = data.params["formant"] else {
                 if op != "get", let code = response?.error?.code, ["conflict", "stale_form"].contains(code) {
-                    changes.removeAll()
-                    action = nil
+                    discardEdits()
                     issue = "設定が変更されました。最新の値を確認してからやり直してください。"
                     exchange()
                     return
@@ -148,7 +153,7 @@ final class Engine {
                 // away. Keep the current selection and any subsequent dial edits.
                 if op == "reset", let error = response?.error {
                     issue = error.message
-                    if !changes.isEmpty || action != nil { exchange() }
+                    if hasEdits { exchange() }
                     return
                 }
                 connected = false
@@ -156,8 +161,7 @@ final class Engine {
                 reason = nil
                 revision = nil
                 generation = nil
-                changes.removeAll()
-                action = nil
+                discardEdits()
                 issue = response?.error?.message ?? "AudioRouter に接続できません。再試行しています。"
                 return
             }
@@ -165,11 +169,10 @@ final class Engine {
             // A polling response must not silently rebase edits queued while
             // the user was still looking at the previous revision.
             if generation != data.selection_generation || (op == "get" && revision != response.revision) {
-                if !changes.isEmpty || action != nil {
+                if hasEdits {
                     issue = "設定が変更されました。最新の値を確認してからやり直してください。"
                 }
-                changes.removeAll()
-                action = nil
+                discardEdits()
             }
             if changes["pitch"] == nil { pitch = p }
             if changes["formant"] == nil { formant = f }
@@ -179,7 +182,7 @@ final class Engine {
             routerActive = data.healthy && data.active
             reason = routerActive ? nil : data.reason ?? (data.healthy ? "Route inactive" : "Controller unavailable")
             connected = true
-            if !changes.isEmpty || action != nil { exchange() }
+            if hasEdits { exchange() }
         }
     }
 
@@ -212,7 +215,7 @@ final class Engine {
         } catch { issue = "設定を保存できません。\(file.path)" }
     }
 
-    func set(_ index: Int, _ value: Float) {
+    package func set(_ index: Int, _ value: Float) {
         if index == 0 { pitch = value } else { formant = value }
         if remote {
             guard connected else { return }
@@ -232,7 +235,7 @@ final class Engine {
         return (Int(version) ?? 0) >= 14
     }
 
-    func start() {
+    package func start() {
         if remote { exchange(); return }
         guard process == nil, mapping == nil else { return }
         needsDriver = !Self.hasCurrentDriver(at: Self.driver)
@@ -249,12 +252,12 @@ final class Engine {
                 self.process = nil
                 if child.terminationStatus != 0 {
                     self.disconnect()
-                    self.issue = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespaces).nonEmpty ?? "Audio engine stopped."
+                    self.issue = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespaces).nonEmpty ?? "音声処理が停止しました。"
                 }
             }
         }
         do { try task.run(); process = task }
-        catch { issue = "Could not start the audio engine." }
+        catch { issue = "音声処理を開始できませんでした。" }
     }
 
     private func attach() -> Bool {
@@ -284,7 +287,7 @@ final class Engine {
         return true
     }
 
-    func sync() {
+    package func sync() {
         if remote { exchange(); return }
         guard !needsDriver else { return }
         guard let mapping else {
@@ -310,7 +313,7 @@ final class Engine {
         connected = false
     }
 
-    func stop() {
+    package func stop() {
         transportEpoch += 1
         sending = false
         generation = nil
@@ -318,32 +321,15 @@ final class Engine {
         scene = nil
         routerActive = false
         reason = nil
-        action = nil
-        changes.removeAll()
+        discardEdits()
         disconnect()
         if let task = process, task.isRunning { task.interrupt() }
         process = nil
     }
 
-    func install() { install(startAfterward: true) }
-
-    func install(startAfterward: Bool) {
-        let source = Bundle.main.resourceURL!.appending(path: "Koe.driver").path
-        let quoted = source.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        // Stage under the system-owned HAL directory. Verify the copied bundle
-        // before making it visible to Core Audio. macOS handles authorization.
-        let script = """
-        set src to quoted form of "\(quoted)"
-        do shell script ("set -eu; cd /Library/Audio/Plug-Ins/HAL; test ! -L Koe.driver; tmp=$(/usr/bin/mktemp -d .koe.XXXXXX); trap '/bin/rm -rf $tmp' EXIT; /usr/bin/ditto " & src & " $tmp/Koe.driver; /usr/sbin/chown -Rh root:wheel $tmp/Koe.driver; /bin/chmod -R go-w $tmp/Koe.driver; /usr/bin/codesign --verify --strict -R='anchor apple generic and identifier \\\"dev.amas.koe.driver\\\" and certificate leaf[subject.OU] = \\\"P5X9736J6B\\\"' $tmp/Koe.driver; if test -e Koe.driver; then /bin/mv Koe.driver $tmp/previous; fi; /bin/mv $tmp/Koe.driver . || { /bin/mv $tmp/previous Koe.driver; exit 1; }; /usr/bin/killall coreaudiod") with administrator privileges
-        """
-        var error: NSDictionary?
-        guard NSAppleScript(source: script)?.executeAndReturnError(&error) != nil, error == nil else {
-            issue = "Installation cancelled or unsuccessful. Reopen Koe to try again."
-            return
-        }
+    package func driverInstalled() {
         issue = nil
         needsDriver = false
-        guard startAfterward else { return }
         let epoch = transportEpoch
         Task {
             try? await Task.sleep(for: .seconds(2))

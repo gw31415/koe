@@ -42,7 +42,7 @@ brew install --cask gw31415/tap/koe
 
 Koe.app、`koe` コマンド、仮想マイク Koe.driver が入る。ドライバーの導入と削除時は Core Audio が再起動し、録音や再生が一時的に途切れる。手動で同じバージョンのドライバーを導入済みの場合は `--adopt` を付ける。取り外すときは `brew uninstall --cask koe`。
 
-[Releases](https://github.com/gw31415/koe/releases/latest) の ZIP からも使える。Koe.app を Applications に移して起動。旧版の Koe を終了し、ドライバーが未導入または旧版なら **Install…** を選び、macOS の管理者認証に従う。このバージョンには Koe.driver 0.4.2 以降が必要。
+[Releases](https://github.com/gw31415/koe/releases/latest) の ZIP からも使える。Koe.app を Applications に移して起動。旧版の Koe を終了し、ドライバーが未導入または旧版なら **インストール…** を選び、macOS の管理者認証に従う。このバージョンには Koe.driver 0.4.2 以降が必要。
 
 ## メニューバー
 

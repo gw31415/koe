@@ -1,4 +1,6 @@
-#if !KOE_EMBEDDED
+#if canImport(KoeUI)
+import KoeUI
+#endif
 import CoreAudio
 import Foundation
 
@@ -88,4 +90,3 @@ enum Handoff {
         return Result(state: next, idle: next.mode == "busy" && next.delegated == true && isIdle(host))
     }
 }
-#endif

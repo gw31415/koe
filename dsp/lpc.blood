@@ -103,15 +103,33 @@ priv fn Lpc.inverse(mut l: Lpc, t: u64) -> f32 {
     let x = l.raw[t & MASK].to_f64()
     // 自己相関の4段平滑で周期に同期した係数変動を抑える。
     // 解析の重心は約496標本前。音声を待たせる追加バッファはない。
+    // 隣り合うラグを2本ずつ更新。重みの乗算順と各段の丸めは変えない。
     let weighted = x*0.008
-    for j in 0..17 {
-        let v = l.raw[(t+16384-j)&MASK].to_f64()
-        l.fast[j] = 0.992*l.fast[j]+weighted*v
-        l.mid[j] += 0.008*(l.fast[j]-l.mid[j])
-        l.slow[j] += 0.008*(l.mid[j]-l.slow[j])
-        l.ac[j] += 0.008*(l.slow[j]-l.ac[j])
-        weighted *= 0.9959919678390986
+    let decay = 0.9959919678390986
+    let mix = std.simd.f64x2.splat(0.008)
+    let keep = std.simd.f64x2.splat(0.992)
+    for pair in 0..8 {
+        let j = pair*2
+        let next = weighted*decay
+        let samples = std.simd.f64x2.from_array([l.raw[(t+16384-j)&MASK].to_f64(), l.raw[(t+16383-j)&MASK].to_f64()])
+        let weights = std.simd.f64x2.from_array([weighted,next])
+        weighted = next*decay
+        let fast = keep*std.simd.f64x2.load_slice(l.fast,j) + weights*samples
+        let mid = std.simd.f64x2.load_slice(l.mid,j)
+        let slow = std.simd.f64x2.load_slice(l.slow,j)
+        let ac = std.simd.f64x2.load_slice(l.ac,j)
+        mid += mix*(fast-mid)
+        slow += mix*(mid-slow)
+        ac += mix*(slow-ac)
+        std.simd.f64x2.store_slice(fast,mut l.fast,j)
+        std.simd.f64x2.store_slice(mid,mut l.mid,j)
+        std.simd.f64x2.store_slice(slow,mut l.slow,j)
+        std.simd.f64x2.store_slice(ac,mut l.ac,j)
     }
+    l.fast[16] = 0.992*l.fast[16]+weighted*l.raw[(t+16368)&MASK].to_f64()
+    l.mid[16] += 0.008*(l.fast[16]-l.mid[16])
+    l.slow[16] += 0.008*(l.mid[16]-l.slow[16])
+    l.ac[16] += 0.008*(l.slow[16]-l.ac[16])
     if t%16 == 0 {
         if l.alpha > 0.0 || l.demand > 0.0 || !l.adaptive { l.solve() }
         // 16 標本ごとに保存し、最大 128 枠分の履歴を保持。

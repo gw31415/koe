@@ -57,6 +57,8 @@ pub struct Changer {
     pub air_mix: f32
     pub share: f32
     pub velocity: f32
+    priv phase_sin: [f64; 256]
+    priv phase_cos: [f64; 256]
     pub seam: f64
     pub fade: f64
     pub startfade: f64
@@ -104,6 +106,14 @@ pub fn Changer.new(sample_rate: u32) -> Changer requires sample_rate >= 8000 && 
     for i in 0..=ramp_len {
         ramp[i] = (0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / ramp_len.to_f64())).to_f32()
     }
+    // 解析区間を固定した位相表。周期が変わっても角度は同じ。
+    let phase_sin: [f64; 256] = [0.0; 256]
+    let phase_cos: [f64; 256] = [0.0; 256]
+    for i in 0..256 {
+        let angle = (i.to_f64()+0.5)*std.f64.PI/64.0
+        phase_sin[i] = std.f64.sin(angle)
+        phase_cos[i] = std.f64.cos(angle)
+    }
     let empty = Grain {
         low: Harmonics.zero(), correction: 0.0, pitch: 1.0, on: false, onset: 0.0, s: 0.0, a: 0.0, speed: 1.0, band: Band.new(rate),
         up: 1.0, fall: NEVER, gain: 1.0, cut: false, voiced: false, down: 1.0,
@@ -112,7 +122,7 @@ pub fn Changer.new(sample_rate: u32) -> Changer requires sample_rate >= 8000 && 
     let pre = scaled(PRE, rate)
     Changer {
         texture: Texture.new(),
-        air: Air.new(),
+        air: Air.new(), phase_sin, phase_cos,
         air_level: 0.0, align_energy: 0.0, align_product: 0.0, air_mix: 0.0, share: 0.0, velocity: 1.0, seam: 0.0, fade: 1.0, startfade: 0.0, center: 0.0, lastcenter: 0.0,
         rate,
         delay,
@@ -256,7 +266,7 @@ pub fn Changer.finish(mut c: Changer, dry: f32, result: f32, ahead: f32) -> f32 
     let shift = std.f32.clamp((c.pitch-c.formant).abs()*12.0,0.0,1.0)
     let confidence = if c.ana.voiced { std.f32.clamp((quality-0.58)*3.0,0.0,1.0) } else { 0.0 }
     c.air.correction = 0.75*shift*confidence*(1.0-c.tract.amount)
-    let output = c.air.sample(dry, result, voice, enabled)
+    let output = c.air.sample(dry, result, voice, enabled,c.tract.cosine)
     let amount = std.f32.clamp((c.formant-1.0).abs()*32.0,0.0,1.0)
     let clean = c.texture.apply(dry,output,ahead,c.ana.period/c.rate.to_f32(),c.ana.voiced,amount)
     if amount == 0.0 { output } else { clean }
@@ -280,9 +290,8 @@ priv fn Changer.warp(mut c: Changer, pos: f64, t: u64, raw: [f32]) -> f32 {
                 let v = raw[b & MASK].to_f64()
                 let u = raw[(b-2) & MASK].to_f64()
                 let e = v*v*0.008 + (v-u)*(v-u)
-                let angle = (i.to_f64()+0.5)*std.f64.PI/64.0
-                q += e*std.f64.sin(angle)
-                r += e*std.f64.cos(angle)
+                q += e*c.phase_sin[i]
+                r += e*c.phase_cos[i]
                 total += e
             }
             correction = std.f64.clamp((q + if r > total*0.08 { 0.12*total } else { 0.0 })/total * 0.18, -0.095, 0.095)
@@ -300,15 +309,19 @@ priv fn Changer.warp(mut c: Changer, pos: f64, t: u64, raw: [f32]) -> f32 {
     let band = Band.new(speed*c.rate)
     let top = t.to_f64()-std.f64.max(scaled(35,c.rate).to_f64(),band.radius.to_f64())
     let right = std.f64.min(at + (speed-1.0)*(pos-c.center), top)
-    let out = c.kernel.read(raw,right,band) - c.lo(right,raw)*0.42
+    // 等速時は三つの読出し位置が一致する。フェードの演算順は保つ。
+    let base = c.lo(at,raw)*0.42
+    let high = c.kernel.read(raw,right,band) - if right == at { base } else { c.lo(right,raw)*0.42 }
+    let out = high
     let z = std.f64.clamp((pos-c.startfade)/c.fade,0.0,1.0)
     if z < 1.0 {
         let left = std.f64.min(at + (speed-1.0)*(pos-c.lastcenter), top)
         let w = (0.5-0.5*std.f64.cos(std.f64.PI*z)).to_f32()
-        out = w*out + (1.0-w)*(c.kernel.read(raw,left,band) - c.lo(left,raw)*0.42)
+        let other = if left == right { high } else { c.kernel.read(raw,left,band) - c.lo(left,raw)*0.42 }
+        out = w*high + (1.0-w)*other
         out *= 1.0 + c.air_mix * (1.0 / std.f32.sqrt(w*w + (1.0-w)*(1.0-w)) - 1.0)
     }
-    soft_limit(out*std.f32.sqrt(c.velocity)+c.lo(at,raw)*0.42)
+    soft_limit(out*std.f32.sqrt(c.velocity)+base)
 }
 priv fn Changer.lo(c: Changer, pos: f64, raw: [f32]) -> f32 {
     let span = scaled(35,c.rate)

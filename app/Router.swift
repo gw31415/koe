@@ -3,8 +3,8 @@ import Darwin
 
 // Bounded, single-request Unix socket transport. Called off the main actor.
 // The daemon owns HAL control. No shared PCM, config writes or helper startup.
-enum Router {
-    struct Request: Encodable, Sendable {
+package enum Router {
+    package struct Request: Encodable, Sendable {
         struct Args: Encodable, Sendable {
             let id: String?
             let selection_generation: UInt64?
@@ -45,13 +45,13 @@ enum Router {
         try JSONDecoder().decode(Response.self, from: exchange(request))
     }
 
-    enum Owner: Equatable, Sendable {
+    package enum Owner: Equatable, Sendable {
         case standalone, managed, discovering, unknown
     }
 
-    struct Reply<T: Decodable>: Decodable {
-        let ok: Bool
-        let data: T?
+    package struct Reply<T: Decodable>: Decodable {
+        package let ok: Bool
+        package let data: T?
         let error: Response.Problem?
     }
     struct UI: Decodable {
@@ -59,17 +59,17 @@ enum Router {
         let discovering: Bool
         let opened: Bool?
     }
-    struct Control: Decodable, Sendable {
+    package struct Control: Decodable, Sendable {
         let uid: String
-        let owner_epoch: String
-        let mode: String
-        let owned: Bool
-        let delegated: Bool?
+        package let owner_epoch: String
+        package let mode: String
+        package let owned: Bool
+        package let delegated: Bool?
         let error: String?
         let processor_id: String?
-        let params: [String: Float]
+        package let params: [String: Float]
         let revision: String
-        var valid: Bool {
+        package var valid: Bool {
             uid == "Koe_UID" && !owner_epoch.isEmpty &&
                 ["pitch","formant"].allSatisfy { abs(params[$0] ?? .infinity) <= 12 }
         }
@@ -87,7 +87,7 @@ enum Router {
         return ui
     }
 
-    static func owner(using transport: (Request) throws -> Data = exchange) -> Owner {
+    package static func owner(using transport: (Request) throws -> Data = exchange) -> Owner {
         do {
             let state = try ui("ui_status", using: transport)
             if state.discovering { return .discovering }
@@ -97,11 +97,11 @@ enum Router {
         } catch { return .unknown }
     }
 
-    static func openPanel() -> Bool {
+    package static func openPanel() -> Bool {
         (try? ui("open_ui").opened) == true
     }
 
-    static func control(_ op: String = "status", epoch: String? = nil,
+    package static func control(_ op: String = "status", epoch: String? = nil,
                         revision: String? = nil, values: [String: Float]? = nil,
                         using transport: (Request) throws -> Data = exchange) throws -> Reply<Control> {
         let request = Request(op: "provider.control_" + op, args: .init(
@@ -111,12 +111,12 @@ enum Router {
         return try JSONDecoder().decode(Reply<Control>.self, from: transport(request))
     }
 
-    static func exchange(_ request: Request) throws -> Data {
+    package static func exchange(_ request: Request) throws -> Data {
         var peer: pid_t = 0
         return try exchangeWithPeer(request, peer: &peer)
     }
 
-    static func exchangeWithPeer(_ request: Request, peer: inout pid_t) throws -> Data {
+    package static func exchangeWithPeer(_ request: Request, peer: inout pid_t) throws -> Data {
         let base = ProcessInfo.processInfo.environment["AUDIOROUTER_HOME"]
             .map { URL(fileURLWithPath: $0).appending(path: "state") }
             ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/AudioRouter")

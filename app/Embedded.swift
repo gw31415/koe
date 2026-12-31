@@ -1,4 +1,3 @@
-#if KOE_EMBEDDED
 import SwiftUI
 
 private let deviceUID = "Koe_UID"
@@ -134,4 +133,3 @@ public typealias DeviceEmit = @convention(c) (UnsafeMutableRawPointer?, UnsafePo
     guard Thread.isMainThread, let handle else { return }
     Unmanaged<EmbeddedPanel>.fromOpaque(handle).takeRetainedValue().close()
 }
-#endif

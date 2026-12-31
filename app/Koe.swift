@@ -1,5 +1,5 @@
 import SwiftUI
-#if !KOE_EMBEDDED
+import KoeUI
 import ServiceManagement
 
 @main
@@ -39,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let panel = NSPopover()
         panel.behavior = .transient
-        let controller = NSHostingController(rootView: Panel(engine: engine))
+        let controller = NSHostingController(rootView: StandalonePanel(engine: engine))
         controller.sizingOptions = [.preferredContentSize]
         panel.contentViewController = controller
         panel.contentSize = controller.view.fittingSize
@@ -163,19 +163,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    private func offerDriver(startAfterward: Bool) {
+    private func offerDriver() {
         let alert = NSAlert()
-        alert.messageText = "Install or update the Koe audio driver?"
-        alert.informativeText = "Koe processes audio routed to its virtual device. macOS will ask for administrator approval. Audio will stop briefly during installation."
-        alert.addButton(withTitle: "Install…")
-        alert.addButton(withTitle: "Not Now")
+        alert.messageText = "Koe のオーディオドライバーをインストールまたは更新しますか？"
+        alert.informativeText = "Koe の仮想デバイスで音声を処理するために必要です。macOS が管理者の承認を求めます。作業中は一時的に音が途切れます。"
+        alert.addButton(withTitle: "インストール…")
+        alert.addButton(withTitle: "今はしない")
         NSApp.activate()
-        if alert.runModal() == .alertFirstButtonReturn { engine.install(startAfterward: startAfterward) }
+        if alert.runModal() == .alertFirstButtonReturn { engine.install() }
     }
 
     private func startMonitoring(prompt: Bool) {
         engine.start()
-        if prompt && engine.needsDriver { offerDriver(startAfterward: true) }
+        if prompt && engine.needsDriver { offerDriver() }
         monitor = Task {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(150)) } catch { break }
@@ -192,17 +192,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-#endif
+private extension Engine {
+    func install() {
+        let source = Bundle.main.resourceURL!.appending(path: "Koe.driver").path
+        let quoted = source.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        // Stage under the system-owned HAL directory. Verify the copied bundle
+        // before making it visible to Core Audio. macOS handles authorization.
+        let script = """
+        set src to quoted form of "\(quoted)"
+        do shell script ("set -eu; cd /Library/Audio/Plug-Ins/HAL; test ! -L Koe.driver; tmp=$(/usr/bin/mktemp -d .koe.XXXXXX); trap '/bin/rm -rf $tmp' EXIT; /usr/bin/ditto " & src & " $tmp/Koe.driver; /usr/sbin/chown -Rh root:wheel $tmp/Koe.driver; /bin/chmod -R go-w $tmp/Koe.driver; /usr/bin/codesign --verify --strict -R='anchor apple generic and identifier \\\"dev.amas.koe.driver\\\" and certificate leaf[subject.OU] = \\\"P5X9736J6B\\\"' $tmp/Koe.driver; if test -e Koe.driver; then /bin/mv Koe.driver $tmp/previous; fi; /bin/mv $tmp/Koe.driver . || { /bin/mv $tmp/previous Koe.driver; exit 1; }; /usr/bin/killall coreaudiod") with administrator privileges
+        """
+        var error: NSDictionary?
+        guard NSAppleScript(source: script)?.executeAndReturnError(&error) != nil, error == nil else {
+            issue = "インストールが完了しませんでした。Koe を開き直して再試行してください。"
+            return
+        }
+        driverInstalled()
+    }
+}
 
-struct Panel: View {
+private struct StandalonePanel: View {
     let engine: Engine
-    @State private var saved = false
-    #if KOE_EMBEDDED
-    private let spacing: CGFloat = 0
-    private let dialWidth: CGFloat? = .infinity
-    #else
-    private let spacing: CGFloat = 24
-    private let dialWidth: CGFloat? = nil
     @State private var login: SMAppService.Status = .notRegistered
 
     private func setLogin(_ enabled: Bool) {
@@ -210,117 +220,29 @@ struct Panel: View {
             if enabled { try SMAppService.mainApp.register() }
             else { try SMAppService.mainApp.unregister() }
         } catch {
-            engine.issue = "Could not change login settings. Check System Settings → General → Login Items."
+            engine.issue = "ログイン設定を変更できませんでした。「システム設定」の「一般」でログイン項目を確認してください。"
         }
         login = SMAppService.mainApp.status
     }
 
-    #endif
-
-    private var status: String {
-        if engine.remoteStandalone { return engine.connected ? "単体用" : "接続中" }
-        if engine.routerID == nil { return engine.live ? "処理中" : "待機中" }
-        guard engine.connected else { return "接続中" }
-        return engine.live ? "処理中" : "配線停止中"
-    }
-
-    private func stopReason(_ code: String) -> String {
-        switch code {
-        case "paused": "AudioRouter が一時停止しています。"
-        case "muted": "AudioRouter がミュートされています。"
-        case "panic": "緊急停止中です。"
-        case "not_sending", "Route inactive": "有効な配線がありません。"
-        case "Controller unavailable": "処理を利用できません。"
-        default: code
-        }
-    }
-
-    private let saveLabel = "Koe 単体の設定を保存"
-    private var reloadLabel: String {
-        engine.routerID == nil ? "Koe 単体の設定を再読込" : "声質の一時変更を取り消す"
-    }
-
-    private var actions: some View {
-        HStack(spacing: 10) {
-            Button(reloadLabel, systemImage: engine.routerID == nil ? "arrow.clockwise" : "arrow.uturn.backward", action: engine.reload)
-                .disabled(!engine.canReload)
-                #if !KOE_EMBEDDED
-                .keyboardShortcut("r")
-                #endif
-                .help(reloadLabel)
-            if engine.canSave {
-                Button(saveLabel, systemImage: saved ? "checkmark" : "square.and.arrow.down") {
-                    engine.issue = nil
-                    engine.save()
-                }
-                .disabled(!engine.canReload)
-                .onChange(of: engine.successfulSaves) {
-                    saved = true
-                }
-                #if !KOE_EMBEDDED
-                .keyboardShortcut("s")
-                #endif
-                .help(saveLabel)
-                .task(id: engine.successfulSaves) {
-                    if saved { try? await Task.sleep(for: .seconds(1)); saved = false }
-                }
-            }
-        }
-        .labelStyle(.iconOnly).buttonStyle(.borderless)
-    }
-
-    private var dials: some View {
-        HStack(spacing: spacing) {
-            Dial(title: "Pitch", value: engine.pitch, tint: Color(red: 0.20, green: 0.53, blue: 0.99)) { engine.set(0, $0) }
-                .frame(maxWidth: dialWidth)
-            Dial(title: "Formant", value: engine.formant, tint: Color(red: 0.57, green: 0.39, blue: 0.95)) { engine.set(1, $0) }
-                .frame(maxWidth: dialWidth)
-        }.id(engine.generation).disabled(!engine.canReload).opacity(engine.canReload ? 1 : 0.55)
-    }
-
     var body: some View {
-        content
-            .onAppear {
-                engine.panelVisible = true
-                #if !KOE_EMBEDDED
-                login = SMAppService.mainApp.status
-                engine.sync()
-                #endif
-            }
-            .onDisappear { engine.panelVisible = false }
-    }
-
-    private var content: some View {
-        #if KOE_EMBEDDED
-        dials
-            .frame(maxWidth: .infinity)
-            .overlay(alignment: .topTrailing) { actions.padding(.trailing, 3) }
-            .overlay(alignment: .topLeading) {
-                if !engine.live || engine.remoteStandalone {
-                    Text(status)
-                        .font(.caption).foregroundStyle(.secondary)
-                        .help(engine.reason.map(stopReason) ?? status)
-                }
-            }
-            .padding(.vertical, 6)
-        #else
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Text("Koe").font(.headline)
                 HStack(spacing: 5) {
                     Circle().fill(engine.live ? Color.green : Color.secondary).frame(width: 7, height: 7)
-                    Text(status).foregroundStyle(.secondary)
+                    Text(engine.status).foregroundStyle(.secondary)
                 }.font(.callout)
-                .help(["Koe", engine.scene, engine.reason.map(stopReason)].compactMap { $0 }.joined(separator: " · "))
+                .help(["Koe", engine.scene, engine.stopReason].compactMap { $0 }.joined(separator: " · "))
                 Spacer()
-                actions
+                PanelActions(engine: engine)
             }
             .padding(.horizontal, 18).frame(height: 44)
             Divider()
             if engine.needsDriver {
-                Button("Install or Update Audio Driver…", action: engine.install).padding(.top, 12)
+                Button("オーディオドライバーをインストールまたは更新…", action: engine.install).padding(.top, 12)
             }
-            dials.padding(.vertical, 12)
+            PanelDials(engine: engine).padding(.vertical, 12)
             Divider()
             HStack {
                 Toggle("ログイン時に起動", isOn: Binding(
@@ -335,62 +257,9 @@ struct Panel: View {
             }
         }
         .frame(width: 356)
-        #endif
-    }
-}
-
-struct Dial: View {
-    let title: String
-    let value: Float
-    let tint: Color
-    let change: (Float) -> Void
-    @State private var origin: Float?
-    private var angle: Double { Double(value) * 11.25 }
-    private var label: String { value == 0 ? "0.0" : String(format: "%+.1f", value) }
-
-    private func adjust(_ next: Float) {
-        change(min(12, max(-12, (next * 10).rounded() / 10)))
-    }
-
-    var body: some View {
-        VStack(spacing: 10) {
-            Text(title).font(.headline)
-            ZStack {
-                ForEach(-12...12, id: \.self) { i in
-                    Capsule().fill(.secondary.opacity(i % 3 == 0 ? 0.75 : 0.35))
-                        .frame(width: 1.5, height: i % 3 == 0 ? 7 : 4)
-                        .offset(y: -67).rotationEffect(.degrees(Double(i) * 11.25))
-                }
-                Circle().trim(from: 0.125, to: 0.875)
-                    .stroke(.secondary.opacity(0.16), style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                    .rotationEffect(.degrees(90)).frame(width: 114, height: 114)
-                Circle().trim(from: min(0.5, 0.5 + angle / 360), to: max(0.5, 0.5 + angle / 360))
-                    .stroke(tint, style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                    .rotationEffect(.degrees(90)).frame(width: 114, height: 114)
-                Circle().fill(Color(nsColor: .controlBackgroundColor).gradient)
-                    .overlay(Circle().strokeBorder(.primary.opacity(0.09)))
-                    .frame(width: 98,height: 98).shadow(color: .black.opacity(0.16), radius: 4,y: 3)
-                Capsule().fill(tint).frame(width: 4,height: 16).offset(y: -34).rotationEffect(.degrees(angle))
-            }
-            .frame(width: 144, height: 144)
-            .contentShape(Circle())
-            .gesture(DragGesture(minimumDistance: 1).onChanged { event in
-                if origin == nil { origin = value }
-                adjust((origin ?? value) - Float(event.translation.height) / 8)
-            }.onEnded { event in
-                if let start = origin { adjust(start - Float(event.translation.height) / 8) }
-                origin = nil
-            })
-            .onTapGesture(count: 2) { change(0) }
-            .help("上下にドラッグで調整・ダブルクリックでリセット")
-            .padding(.bottom, -18)
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(label).font(.system(size: 20, weight: .medium, design: .rounded)).monospacedDigit()
-                Text("st").foregroundStyle(.secondary)
-            }
+        .onAppear {
+            login = SMAppService.mainApp.status
+            engine.sync()
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title).accessibilityValue("\(label) semitones")
-        .accessibilityAdjustableAction { adjust(value + ($0 == .increment ? 0.1 : -0.1)) }
     }
 }
